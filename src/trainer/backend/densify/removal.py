@@ -54,8 +54,8 @@ class RemovalPruner(ComputePass):
         raster = self._raster
         self._dispatch(
             self._k.accumulate, "removal_cost",
-            thread_count=[(self._rasterizer.width + 3) // 4,
-                          (self._rasterizer.height + 3) // 4, 1],
+            thread_count=[(self._rasterizer.active_width + 3) // 4,
+                          (self._rasterizer.active_height + 3) // 4, 1],
             camera=self._rasterizer.camera_buffer,
             blend_data=raster.blend_data.storage,
             tile_start=raster.tile_start.storage,

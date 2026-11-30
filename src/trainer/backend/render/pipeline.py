@@ -98,6 +98,7 @@ class TrainingPipeline:
         use_flat_bucket_backward: bool = True,
         densify_mode: DensificationMode = DensificationMode.SIMPLE,
         slang_session: spy.SlangSession | None = None,
+        ref_pixels: float | None = None,
     ) -> None:
         self.device = device
         self.slang_session = device.slang_session if slang_session is None else slang_session
@@ -107,6 +108,7 @@ class TrainingPipeline:
         self.kernels = KernelLibrary(device, self.slang_session)
         self.width = width
         self.height = height
+        self._ref_pixels = float(width * height) if ref_pixels is None else float(ref_pixels)
         self.max_splats = max_splats
         self.max_sort_pairs = max_sort_pairs or default_sort_pairs(max_splats, viewer_only)
         self.viewer_only = viewer_only
@@ -213,14 +215,15 @@ class TrainingPipeline:
         self.simple_densifier = SimpleDensifier(
             commands, kernels, primitive=b.primitive, adam=b.adam,
             resources=b.densification, eta=b.eta, sh=b.sh, scan=self.scan, arena=arena,
-            width=self.width, height=self.height, capacity=capacity)
+            width=self.width, height=self.height, capacity=capacity,
+            ref_pixels=self._ref_pixels)
         if b.eta is not None:
             self.structure_densifier = StructureDensifier(
                 commands, kernels, primitive=b.primitive, adam=b.adam,
                 resources=b.densification, eta=b.eta, split=b.structure,
                 gradients=b.gradients, raster=b.raster, sh=b.sh, scan=self.scan,
                 arena=arena, opacity=self.opacity_reset, width=self.width,
-                height=self.height, capacity=capacity)
+                height=self.height, capacity=capacity, ref_pixels=self._ref_pixels)
         self.morton = MortonReorder(
             commands, kernels, primitive=b.primitive, adam=b.adam, eta=b.eta, sh=b.sh,
             sort=self.sort, scan=self.scan, arena=arena, capacity=capacity)
@@ -311,15 +314,20 @@ class TrainingPipeline:
         self.targets.flush()
         self.loss.record(rendered=self.buffers.raster.output_image,
                          target=self.targets.active,
-                         stbn_kwargs=self._stbn_kwargs(contextual))
+                         stbn_kwargs=self._stbn_kwargs(contextual),
+                         width=self.rasterizer.active_width,
+                         height=self.rasterizer.active_height)
 
     def record_backward(self, contextual: IterationContextualVariables) -> None:
+        active_w = self.rasterizer.active_width
+        active_h = self.rasterizer.active_height
         self.backward.record(contextual, self._stbn_kwargs(contextual))
         variables = contextual.densification_variables
         if variables is not None and variables.structure_tensor_texture is not None:
             structure = variables.structure_tensor_texture
             if not isinstance(structure, spy.Texture):
-                structure = self.targets.structure_texture(structure)
+                structure = self.targets.structure_texture(
+                    structure, width=active_w, height=active_h)
             kwargs = dict(variables.structure_kwargs or {})
             if kwargs.get("pass_idx") is None:
                 kwargs["pass_idx"] = self.iteration
@@ -328,7 +336,7 @@ class TrainingPipeline:
                     structure, self.rasterizer.camera_buffer, **kwargs)
         if self.backward.tracks_screen_gradient(contextual):
             with self.commands.marker_group("accumulate_iter"):
-                self.densify_stats.accumulate()
+                self.densify_stats.accumulate(width=active_w, height=active_h)
 
     def train_step(self, camera: Camera, *, lrs: AdamLRs,
                    contextual: IterationContextualVariables | None = None) -> None:
@@ -337,6 +345,7 @@ class TrainingPipeline:
             contextual = self._current_render_state()
         self.set_extinction_hardness(contextual.hardness_value)
         self.set_active_sh_degree(contextual.sh_degree)
+        pixels = float(camera.image_size[0] * camera.image_size[1])
         group = self.commands.marker_group
         with self.commands.recording("train_step"):
             with group("forward"):
@@ -348,7 +357,7 @@ class TrainingPipeline:
             with group("regularization"):
                 self.regularizer.record()
             with group("adam"):
-                self.optimizer.record(lrs, contextual.sh_degree)
+                self.optimizer.record(lrs, contextual.sh_degree, pixels_per_step=pixels)
 
     def rasterize(self, camera: Camera,
                   contextual: IterationContextualVariables | None = None) -> None:
@@ -363,7 +372,11 @@ class TrainingPipeline:
 
     def read_output_image(self) -> np.ndarray:
         with self.gpu_lock:
-            return self.buffers.raster.output_image.to_numpy()
+            img = self.buffers.raster.output_image.to_numpy()
+        w, h = self.rasterizer.active_width, self.rasterizer.active_height
+        if (w, h) != (self.width, self.height):
+            return np.ascontiguousarray(img[:h, :w])
+        return img
 
     def read_bin_debug(self) -> tuple[np.ndarray, np.ndarray, int, int]:
         b, r = self.buffers, self.buffers.raster

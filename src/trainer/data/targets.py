@@ -25,14 +25,57 @@ class TargetDataset:
         self._use_alpha = use_alpha
         # Decoding is startup's long pole and OpenCV releases the GIL, so decode on threads.
         started = time.time()
-        workers = default_workers_numbers(len(scene.images))
-        self._srgb = list(map_ordered(
-            lambda entry: load_colmap_image(
-                entry, scene.image_dir, width, height, load_alpha=use_alpha),
-            scene.images, workers=workers))
-        print(f"[data] loaded {len(self._srgb)} targets at {width}x{height} in "
+        self._srgb = self._load_all(scene, use_alpha=use_alpha)
+        sizes = {img.shape[:2] for img in self._srgb}
+        if len(sizes) == 1:
+            h, w = next(iter(sizes))
+            size_desc = f"{w}x{h}"
+        else:
+            size_desc = f"{len(sizes)} sizes (canvas {width}x{height})"
+        workers = default_workers_numbers(len({e.disk_name for e in scene.images}))
+        print(f"[data] loaded {len(self._srgb)} targets at {size_desc} in "
               f"{time.time() - started:.1f}s ({workers} decode threads)", flush=True)
         self._linear_cache: dict[int, np.ndarray] = {}
+
+    @staticmethod
+    def _load_all(scene: ColmapDataset, *, use_alpha: bool) -> list[np.ndarray]:
+        """Decode each unique source image once; shared panoramas remap all faces from RAM."""
+        grouped: dict[str, list[tuple[int, object]]] = {}
+        for idx, entry in enumerate(scene.images):
+            grouped.setdefault(entry.disk_name, []).append((idx, entry))
+
+        # Fast path when every entry has its own disk image.
+        if len(grouped) == len(scene.images):
+            workers = default_workers_numbers(len(scene.images))
+            return list(map_ordered(
+                lambda entry: load_colmap_image(
+                    entry, scene.image_dir,
+                    entry.camera.image_size[0], entry.camera.image_size[1],
+                    load_alpha=use_alpha),
+                scene.images, workers=workers))
+
+        # Shared source images (e.g. 360 panoramas): decode once per source file, remap all views.
+        from trainer.data.image_io import read_image_float32, resize_image_float32
+
+        results: list[np.ndarray | None] = [None] * len(scene.images)
+
+        def decode_group(item: tuple[str, list[tuple[int, object]]]) -> list[tuple[int, np.ndarray]]:
+            disk_name, members = item
+            raw = read_image_float32(scene.image_dir / disk_name, load_alpha=use_alpha)
+            produced: list[tuple[int, np.ndarray]] = []
+            for idx, entry in members:
+                w, h = entry.camera.image_size
+                view = entry.remap.apply(raw) if entry.remap is not None else raw
+                if (view.shape[1], view.shape[0]) != (w, h):
+                    view = resize_image_float32(view, w, h)
+                produced.append((idx, view))
+            return produced
+
+        workers = default_workers_numbers(len(grouped))
+        for batch in map_ordered(decode_group, list(grouped.items()), workers=workers):
+            for idx, img in batch:
+                results[idx] = img
+        return [img for img in results if img is not None]
 
     @property
     def srgb(self) -> list[np.ndarray]:

@@ -13,6 +13,7 @@ import numpy as np
 from trainer.backend.densify.morton import morton_bounds
 from trainer.data.colmap import ColmapDataset, ColmapImageEntry, load_colmap
 from trainer.data.dataset import Camera
+from trainer.data.panorama import PanoramaLayout
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,11 @@ class SceneContext:
     holdout_stride: int
     morton_min: np.ndarray
     morton_max: np.ndarray
+    mean_pixel_area: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.mean_pixel_area <= 0.0:
+            object.__setattr__(self, "mean_pixel_area", float(self.width * self.height))
 
     def camera_sets(self) -> tuple[CameraSet, CameraSet]:
         return split_camera_sets(self.colmapScene.images, self.test_indices, self.train_indices)
@@ -50,30 +56,49 @@ def split_camera_sets(images: Sequence[ColmapImageEntry], test_indices: Sequence
 
 
 def holdout_split(camera_count: int, stride: int,
-                  holdout: bool) -> tuple[list[int], list[int]]:
-    """``(test, train)`` indices: every ``stride``-th camera is held out (3DGS
-    llffhold); without holdout every camera is both trained and evaluated."""
+                  holdout: bool,
+                  groups: Sequence[str | None] | None = None) -> tuple[list[int], list[int]]:
+    """``(test, train)`` indices: every ``stride``-th camera (or source capture group) is
+    held out (3DGS llffhold); without holdout every camera is both trained and evaluated."""
     if not holdout:
         return list(range(camera_count)), list(range(camera_count))
-    return ([i for i in range(camera_count) if i % stride == 0],
-            [i for i in range(camera_count) if i % stride != 0])
+    if groups is None or all(g is None for g in groups):
+        return ([i for i in range(camera_count) if i % stride == 0],
+                [i for i in range(camera_count) if i % stride != 0])
+    # Group-aware split: keep all virtual faces of the same 360 panorama in the same split.
+    group_order: dict[object, int] = {}
+    test: list[int] = []
+    train: list[int] = []
+    for i, group in enumerate(groups):
+        key: object = group if group is not None else ("__unique__", i)
+        rank = group_order.setdefault(key, len(group_order))
+        (test if rank % stride == 0 else train).append(i)
+    return test, train
 
 
 def load_scene_context(args: argparse.Namespace, prepared: ColmapDataset | None = None) -> SceneContext:
     if prepared is None:
-        colmap_scene = load_colmap(args.scene, width=args.width, height=args.height,
-                                  downsample=args.downsample, init_opacity=args.init_opacity)
+        colmap_scene = load_colmap(
+            args.scene,
+            width=args.width,
+            height=args.height,
+            downsample=args.downsample,
+            init_opacity=args.init_opacity,
+            pano_layout=getattr(args, "pano_layout", PanoramaLayout.CUBEMAP),
+            pano_fov=getattr(args, "pano_fov", 90.0),
+        )
     else:
         # Stereo appends by replacing arrays in this dictionary. Each run starts from the imported cloud.
         colmap_scene = replace(prepared, initial_points=prepared.initial_points.copy())
     camera_count = len(colmap_scene.images)
     initial_count = colmap_scene.initial_points["means"].shape[0]
-    width, height = colmap_scene.images[0].camera.image_size
+    width, height = colmap_scene.max_image_size
     print(f"loaded {camera_count} cameras, {initial_count} init points, "
           f"scene_extent={colmap_scene.scene_extent:.3f}")
 
     stride = max(args.eval_holdout_stride, 1)
-    test_indices, train_indices = holdout_split(camera_count, stride, bool(args.eval_holdout))
+    groups = [e.source_group for e in colmap_scene.images]
+    test_indices, train_indices = holdout_split(camera_count, stride, bool(args.eval_holdout), groups=groups)
     if getattr(args, "stereo_init", False) and initial_count < args.max_splats:
         from trainer.data.stereo import DEFAULT_SEED_LIMIT, seed_from_stereo
         limit = min(DEFAULT_SEED_LIMIT, args.max_splats - initial_count)
@@ -89,6 +114,12 @@ def load_scene_context(args: argparse.Namespace, prepared: ColmapDataset | None 
     morton_min, morton_max = morton_bounds(colmap_scene.initial_points["means"])
     print(f"schedule: densify [{args.densify_from}, {args.densify_to}] every {args.densify_every}")
 
+    area_indices = train_indices or list(range(camera_count))
+    mean_area = float(np.mean([
+        colmap_scene.images[i].camera.image_size[0] * colmap_scene.images[i].camera.image_size[1]
+        for i in area_indices
+    ]))
+
     return SceneContext(
         colmapScene=colmap_scene,
         width=width,
@@ -101,4 +132,5 @@ def load_scene_context(args: argparse.Namespace, prepared: ColmapDataset | None 
         holdout_stride=stride,
         morton_min=morton_min,
         morton_max=morton_max,
+        mean_pixel_area=mean_area,
     )

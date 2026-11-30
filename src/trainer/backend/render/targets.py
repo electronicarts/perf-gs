@@ -36,30 +36,52 @@ class TargetImages:
         self.height = height
         self.active: spy.Texture = owned
         self._pending: np.ndarray | None = None
+        self._staging: np.ndarray | None = None
         self._structure: spy.Texture | None = None
+
+    def _validate_size(self, h: int, w: int) -> None:
+        if not (1 <= w <= self.width and 1 <= h <= self.height):
+            raise ValueError(
+                f"target size {(w, h)} exceeds pipeline canvas {(self.width, self.height)}"
+            )
+
+    def _stage_to_canvas(self, packed: np.ndarray) -> np.ndarray:
+        """Copy an off-size ``(h, w, 4)`` uint8 view into the top-left of the canvas staging array."""
+        h, w = packed.shape[:2]
+        if (w, h) == (self.width, self.height):
+            return packed
+        if self._staging is None:
+            self._staging = np.zeros((self.height, self.width, 4), dtype=np.uint8)
+        self._staging[:h, :w] = packed
+        return self._staging
 
     def set_image(self, rgb: np.ndarray) -> None:
         """Upload ``(H, W, 3)`` sRGB into the owned target and make it active."""
-        assert rgb.shape == (self.height, self.width, 3), (
-            f"target shape {rgb.shape} != ({self.height}, {self.width}, 3)")
-        self._owned.copy_from_numpy(srgb01_to_u8(self._with_alpha(rgb)))
+        assert rgb.ndim == 3 and rgb.shape[2] == 3, (
+            f"target shape {rgb.shape} != (H, W, 3)")
+        self._validate_size(rgb.shape[0], rgb.shape[1])
+        packed = srgb01_to_u8(self._with_alpha(rgb))
+        self._owned.copy_from_numpy(self._stage_to_canvas(packed))
         self.active = self._owned
 
     def pack(self, image: np.ndarray) -> np.ndarray:
         """CPU half of :meth:`create` (pure numpy, so it can run on a thread pool)."""
         if image.ndim == 3 and image.shape[2] == 4:
-            assert image.shape[:2] == (self.height, self.width)
+            self._validate_size(image.shape[0], image.shape[1])
             return srgb01_to_u8(image)
-        assert image.shape == (self.height, self.width, 3), (
-            f"target shape {image.shape} != ({self.height}, {self.width}, 3)")
+        assert image.ndim == 3 and image.shape[2] == 3, (
+            f"target shape {image.shape} != (H, W, 3)")
+        self._validate_size(image.shape[0], image.shape[1])
         return srgb01_to_u8(self._with_alpha(image))
 
     def upload(self, packed: np.ndarray) -> spy.Texture:
         """GPU half of :meth:`create`; must run on the device's thread."""
+        h, w = int(packed.shape[0]), int(packed.shape[1])
+        self._validate_size(h, w)
         texture = self._device.create_texture(
             type=spy.TextureType.texture_2d,
             format=spy.Format.rgba8_unorm,
-            width=self.width, height=self.height,
+            width=w, height=h,
             usage=_TEXTURE_USAGE,
             label="target_image_cached",
         )
@@ -82,10 +104,12 @@ class TargetImages:
     def flush(self) -> None:
         """Upload a streamed target into the owned texture (inside the active batch)."""
         if self._pending is not None:
-            self._commands.upload_texture(self._owned, self._pending)
+            self._commands.upload_texture(self._owned, self._stage_to_canvas(self._pending))
             self._pending = None
 
-    def structure_texture(self, builder) -> spy.Texture:
+    def structure_texture(self, builder, *,
+                          width: int | None = None,
+                          height: int | None = None) -> spy.Texture:
         """Structure field of the streamed active target, derived on the GPU by
         ``builder.record(source, destination)``."""
         if self._structure is None:
@@ -94,11 +118,12 @@ class TargetImages:
                 width=self.width, height=self.height, usage=_TEXTURE_USAGE,
                 label="structure_tensor_streamed")
         if builder.commands is self._commands:
-            builder.record(self.active, self._structure)
+            builder.record(self.active, self._structure, width=width, height=height)
         else:
             with builder.commands.attached(self._commands.batch):
-                builder.record(self.active, self._structure)
+                builder.record(self.active, self._structure, width=width, height=height)
         return self._structure
 
     def _with_alpha(self, rgb: np.ndarray) -> np.ndarray:
-        return np.concatenate([rgb, np.ones((self.height, self.width, 1), rgb.dtype)], axis=-1)
+        h, w = rgb.shape[:2]
+        return np.concatenate([rgb, np.ones((h, w, 1), rgb.dtype)], axis=-1)

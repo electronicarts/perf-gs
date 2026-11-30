@@ -87,6 +87,9 @@ def create_pipeline(*, device: spy.Device, gpu_lock: Any, scene: SceneContext,
                     initial_state: dict | None = None,
                     slang_session: spy.SlangSession | None = None) -> TrainingPipeline:
     capacity_override = {} if max_sort_pairs is None else {"max_sort_pairs": max_sort_pairs}
+    colmap_scene = getattr(scene, "colmapScene", None)
+    if colmap_scene is not None and not colmap_scene.uniform_resolution:
+        capacity_override["ref_pixels"] = scene.mean_pixel_area
     return TrainingPipeline(
         device=device,
         width=scene.width,

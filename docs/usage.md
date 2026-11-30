@@ -14,7 +14,7 @@ The benchmark workstations ran Windows, Python 3.11.9, SlangPy 0.42.0 and Vulkan
 
 ## Datasets
 
-Pass `--scene` the directory containing the registered photos in `images/` and the COLMAP reconstruction in `sparse/0/`. The loader accepts binary or text cameras, images and points. For `--downsample 2` or `4` it uses `images_2/` or `images_4/` when available and otherwise resizes on load. Use `--downsample 1` for the original resolution. [COLMAP loader](../src/trainer/data/colmap.py)
+Pass `--scene` the directory containing the registered photos in `images/` and the COLMAP reconstruction in `sparse/0/`. The loader accepts binary or text cameras, images and points across JPEG, PNG, WebP, BMP, and TIFF (including nested camera subfolders). Supported COLMAP camera models include pinhole (`SIMPLE_PINHOLE`, `PINHOLE`), radial/OpenCV distorted perspective (`SIMPLE_RADIAL`, `RADIAL`, `OPENCV`, `FULL_OPENCV`), fisheye/FOV (`SIMPLE_FISHEYE`, `FISHEYE`, `SIMPLE_RADIAL_FISHEYE`, `RADIAL_FISHEYE`, `OPENCV_FISHEYE`, `FOV`, `THIN_PRISM_FISHEYE`), and 360-degree equirectangular panoramas (`EQUIRECTANGULAR`). Distorted and fisheye models are undistorted on load to black-border-free pinhole views, equirectangular panoramas are projected into virtual pinhole views (`--pano-layout {cubemap,no_nadir,horizon,rings}`, `--pano-fov`), and mixed per-camera resolutions / aspect ratios train natively without stretching. For raw 360-degree panorama folders without poses, both the hub and `python -m trainer.frontend.reconstruction INPUT OUTPUT` automatically detect 2:1 equirectangular images and reconstruct them via a COLMAP 4 virtual pinhole rig. For `--downsample 2` or `4` it uses `images_2/` or `images_4/` when available and otherwise resizes on load. Use `--downsample 1` for the original resolution. [COLMAP loader](../src/trainer/data/colmap.py) · [Camera adapters](../src/trainer/data/camera_models.py) · [Panorama projection](../src/trainer/data/panorama.py)
 
 The optional download helpers use the dataset authors’ archives. Paths below are relative to the checkout.
 
@@ -23,8 +23,9 @@ The optional download helpers use the dataset authors’ archives. Paths below a
 | Mip-NeRF 360 | `python scripts/data/download_mipnerf360.py` | About 12 GB for bicycle, bonsai, counter, garden, kitchen, room and stump in `datasets/360_v2/`. [Dataset](#ref-mipnerf360) |
 | Mip-NeRF 360 extra scenes | `python scripts/data/download_mipnerf360.py --set extra` | About 4.5 GB for flowers and treehill in `datasets/360_extra_scenes/`. Use `--set all` for all nine. [Dataset and terms](https://jonbarron.info/mipnerf360/) |
 | Tanks & Temples and Deep Blending | `python scripts/data/download_tandt_db.py` | One archive of about 650 MB. Use `--set tandt` to keep train and truck in `datasets/tandt/`, or `--set db` to keep drjohnson and playroom in `datasets/db/`. [Tanks & Temples](#ref-tandt) · [Deep Blending](#ref-deepblending) |
+| TartanAir V2 360° Panoramas | `python scripts/data/download_tartanair_pano.py` | About 450 MB per SHA-256-verified shard (CC BY 4.0, COLMAP release). Places `ArchVizTinyHouseDay-easy-P006` (50 2048×1024 equirectangular frames + COLMAP `EQUIRECTANGULAR` model) in `datasets/tartanair_pano/`. Use `--all-in-shard` or `--shard N` for more scenes. [TartanAir](https://tartanair.org/) |
 
-Both helpers skip complete datasets. Use `--dest DIR` to choose the parent directory, `--keep-zip` to retain the archive, or `--force` to download again.
+The helpers skip complete datasets. Use `--dest DIR` to choose the parent directory, `--keep-zip` / `--keep-archive` to retain the archive, or `--force` to download again.
 
 Sparse pixel supervision with NVIDIA’s spatiotemporal blue-noise masks requires a separate download. From a checkout, `python scripts/data/download_stbn.py` puts the masks in `.stbn/`. A wheel installation looks for the cache in the working directory. [Mask sources and asset terms](stbn_pixel_sampling.md)
 

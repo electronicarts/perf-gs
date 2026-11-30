@@ -69,6 +69,14 @@ def build_parser() -> argparse.ArgumentParser:
                     help="force render width (overrides --downsample)")
     parser.add_argument("--height", type=int, default=None,
                     help="force render height (overrides --downsample)")
+    parser.add_argument("--pano-layout", type=str, default="cubemap",
+                    choices=["cubemap", "no_nadir", "horizon", "rings"],
+                    help="virtual pinhole layout when ingesting 360-degree equirectangular "
+                         "panoramas: cubemap (6 faces, full sphere), no_nadir (5 faces, drops "
+                         "tripod/operator nadir), horizon (4 equatorial faces), or rings "
+                         "(12 overlapping faces).")
+    parser.add_argument("--pano-fov", type=float, default=90.0,
+                    help="virtual pinhole field of view in degrees for equirectangular panoramas.")
     parser.add_argument("--preview-every", type=int, default=0,
                     help="sample training-view loss and PSNR every N iterations (default: off). "
                          "With evaluation enabled, previews also render every camera.")

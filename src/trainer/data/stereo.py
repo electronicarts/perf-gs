@@ -43,8 +43,9 @@ def seed_from_stereo(dataset: ColmapDataset, train_indices: Sequence[int], limit
     points = dataset.initial_points
     if len(entries) < 3 or not len(points["means"]) or limit <= 0:
         return 0
-    width, height = entries[0].camera.image_size
-    size = (672, max(96, round(672 * height / width)))
+    width = max(e.camera.image_size[0] for e in entries)
+    height = max(e.camera.image_size[1] for e in entries)
+    size = (672, max(96, round(672 * height / max(width, 1))))
     rotations, translations = np.split(np.array([e.camera.view_matrix[:3] for e in entries], np.float64), [3], axis=2)
     centers = -(rotations.transpose(0, 2, 1) @ translations)[:, :, 0]
     intrinsics = [_intrinsics(entry.camera.proj_matrix, *size) for entry in entries]

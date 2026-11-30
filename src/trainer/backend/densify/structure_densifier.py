@@ -52,11 +52,12 @@ class StructureDensifier(Densifier):
                  split: StructureSplitResources, gradients: GradientResources,
                  raster: RasterResources, sh: SphericalHarmonicsResources | None,
                  scan: PrefixScan, arena: ArenaCommitter, opacity: OpacityReset,
-                 width: int, height: int, capacity: int) -> None:
+                 width: int, height: int, capacity: int,
+                 ref_pixels: float | None = None) -> None:
         super().__init__(
             commands, kernels, primitive=primitive, adam=adam, resources=resources,
             eta=eta, sh=sh, scan=scan, arena=arena, width=width, height=height,
-            capacity=capacity,
+            capacity=capacity, ref_pixels=ref_pixels,
         )
         self._eta: EtaResources = eta
         self._fixed_point = fixed_point_format(kernels.session)

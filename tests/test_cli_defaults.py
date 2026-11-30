@@ -36,6 +36,8 @@ EXPECTED_DEFAULTS = {
     "downsample": None,
     "width": None,
     "height": None,
+    "pano_layout": "cubemap",
+    "pano_fov": 90.0,
     "preview_every": 0,
     # Loss/PSNR sampling for the viewer's LOSS graph and log lines; each tick re-renders. 0 = off.
     "log_every": 0,

@@ -73,6 +73,11 @@ class Rasterizer(ComputePass):
         self.height = height
         self.num_tiles_x = num_tiles_x
         self.num_tiles_y = num_tiles_y
+        # Active viewport of the last uploaded camera (<= allocated canvas above).
+        self.active_width = width
+        self.active_height = height
+        self.active_tiles_x = num_tiles_x
+        self.active_tiles_y = num_tiles_y
         self._capacity = capacity
         self.camera_buffer = device.create_buffer(
             size=_CAMERA_BYTES,
@@ -85,15 +90,24 @@ class Rasterizer(ComputePass):
     def num_tiles(self) -> int:
         return self.num_tiles_x * self.num_tiles_y
 
+    @property
+    def active_num_tiles(self) -> int:
+        return self.active_tiles_x * self.active_tiles_y
+
     def upload_camera(self, camera: Camera) -> None:
-        if camera.image_size != (self.width, self.height):
+        cam_w, cam_h = camera.image_size
+        if not (1 <= cam_w <= self.width and 1 <= cam_h <= self.height):
             raise ValueError(
-                f"camera resolution {camera.image_size} does not match pipeline "
-                f"resolution {(self.width, self.height)}")
+                f"camera resolution {camera.image_size} exceeds pipeline "
+                f"canvas {(self.width, self.height)}")
+        self.active_width = cam_w
+        self.active_height = cam_h
+        self.active_tiles_x = (cam_w + TILE_WIDTH - 1) // TILE_WIDTH
+        self.active_tiles_y = (cam_h + TILE_HEIGHT - 1) // TILE_HEIGHT
         data = np.empty(36, dtype=np.float32)
         data[0:16] = camera.view_matrix.flatten()
         data[16:32] = camera.proj_matrix.flatten()
-        data[32:34] = np.array([self.width, self.height], dtype=np.float32)
+        data[32:34] = np.array([cam_w, cam_h], dtype=np.float32)
         data[34:36] = COS4_SRGB_EXPONENT * self.natural_vignetting, 0.0
         self.camera_buffer.copy_from_numpy(np.ascontiguousarray(data.view(np.uint8)))
 
@@ -101,14 +115,16 @@ class Rasterizer(ComputePass):
         self.upload_camera(camera)
         k, r = self._k, self.raster
         primitive, config = self._primitive, self.config
-        num_tiles, capacity = self.num_tiles, self._capacity
+        width, height = self.active_width, self.active_height
+        tiles_x, tiles_y = self.active_tiles_x, self.active_tiles_y
+        num_tiles, capacity = self.active_num_tiles, self._capacity
 
         with self._marker_group("clear"):
             self._dispatch(k.clear_textures, "clear_textures",
-                thread_count=[self.width, self.height, 1],
+                thread_count=[width, height, 1],
                 output_image=r.output_image,
                 gaussian_count_per_pixel=r.gaussian_count_per_pixel,
-                frame_dim=spy.uint2(self.width, self.height))
+                frame_dim=spy.uint2(width, height))
             self._dispatch(k.clear_tile_ranges, "clear_tile_ranges",
                 thread_count=[num_tiles, 1, 1],
                 tile_start=r.tile_start.storage,
@@ -226,8 +242,8 @@ class Rasterizer(ComputePass):
         with self._marker_group("rasterize"):
             # One warp per tile, two pixels per lane, two vertically adjacent tiles per workgroup.
             self._dispatch(k.forward, "forward",
-                thread_count=[self.num_tiles_x * TILE_WIDTH,
-                              (self.num_tiles_y + 1) // 2 * TILE_HEIGHT, 1],
+                thread_count=[tiles_x * TILE_WIDTH,
+                              (tiles_y + 1) // 2 * TILE_HEIGHT, 1],
                 blend_data=r.blend_data.storage,
                 tile_start=r.tile_start.storage,
                 tile_end=r.tile_end.storage,

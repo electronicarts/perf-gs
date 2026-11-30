@@ -71,7 +71,13 @@ def fit_lens_strength(scene_dir: Path, train_images: dict[str, int], targets) ->
     cameras = _parse_cameras_bin(sparse / "cameras.bin")
     if len(cameras) != 1 or sensors != cameras.keys():
         return 0., 0
-    intrinsics = cameras[sensors.pop()]
+    cam = cameras[sensors.pop()]
+    if not cam.is_pinhole:
+        return 0., 0
+    fx = cam.params[0]
+    fy = cam.params[0] if cam.model_name == "SIMPLE_PINHOLE" else cam.params[1]
+    cx, cy = (cam.params[1], cam.params[2]) if cam.model_name == "SIMPLE_PINHOLE" else (cam.params[2], cam.params[3])
+    intrinsics = {"width": cam.width, "height": cam.height, "fx": fx, "fy": fy, "cx": cx, "cy": cy}
     tracks = {r["name"]: r["tracks"] for r in records if "tracks" in r}
     views = [_sample_tracks(tracks[n], intrinsics, targets[train_images[n]]) for n in samples if n in tracks]
     rng = np.random.default_rng(872)

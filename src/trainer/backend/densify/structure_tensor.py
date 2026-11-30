@@ -90,51 +90,60 @@ class StructureTensor(ComputePass):
             type=spy.TextureType.texture_2d, format=spy.Format.rgba32_float,
             width=self.width, height=self.height, usage=_TEXTURE_USAGE, label=f"st_{label}")
 
-    def _dispatch_2d(self, kernel, marker: str, **kwargs) -> None:
-        self._dispatch(kernel, marker, thread_count=self._threads, **kwargs)
+    def _dispatch_2d(self, kernel, marker: str, threads: list[int], **kwargs) -> None:
+        self._dispatch(kernel, marker, thread_count=threads, **kwargs)
 
-    def _blur(self, src: spy.Texture, dst: spy.Texture, sigma: float) -> None:
+    def _blur(self, src: spy.Texture, dst: spy.Texture, sigma: float,
+              dim: spy.uint2, threads: list[int]) -> None:
         """Separable Gaussian (scipy ``mode='nearest'``); in place is fine."""
         radius = _blur_radius(sigma)
-        self._dispatch_2d(self._k.blur_h, "st_blur_h", src=src, dst=self._scratch,
-                          dim=self._dim, sigma=float(sigma), radius=int(radius))
-        self._dispatch_2d(self._k.blur_v, "st_blur_v", src=self._scratch, dst=dst,
-                          dim=self._dim, sigma=float(sigma), radius=int(radius))
+        self._dispatch_2d(self._k.blur_h, "st_blur_h", threads, src=src, dst=self._scratch,
+                          dim=dim, sigma=float(sigma), radius=int(radius))
+        self._dispatch_2d(self._k.blur_v, "st_blur_v", threads, src=self._scratch, dst=dst,
+                          dim=dim, sigma=float(sigma), radius=int(radius))
 
-    def record(self, src: spy.Texture, dst: spy.Texture) -> None:
+    def record(self, src: spy.Texture, dst: spy.Texture, *,
+               width: int | None = None, height: int | None = None) -> None:
         """Record the field of the sRGB image in ``src`` into ``dst``; no submit."""
+        w = self.width if width is None else int(width)
+        h = self.height if height is None else int(height)
+        if not (1 <= w <= self.width and 1 <= h <= self.height):
+            raise ValueError(
+                f"structure tensor region {w}x{h} exceeds allocated {self.width}x{self.height}")
+        dim = spy.uint2(w, h)
+        threads = [w, h, 1]
         k = self._k
         with self._marker_group("structure_tensor"):
-            self._blur(src, self._smoothed, self.sigma_base)
-            self._dispatch_2d(k.sobel_tensor, "st_sobel_tensor", smoothed=self._smoothed,
-                              tensorOut=self._base, dim=self._dim)
-            self._blur(self._base, self._base, 1.0)
+            self._blur(src, self._smoothed, self.sigma_base, dim, threads)
+            self._dispatch_2d(k.sobel_tensor, "st_sobel_tensor", threads,
+                              smoothed=self._smoothed, tensorOut=self._base, dim=dim)
+            self._blur(self._base, self._base, 1.0, dim, threads)
             self._dispatch(k.clear_max_trace, "st_clear_max_trace",
                            thread_count=[1, 1, 1], maxTrace=self._max_trace.storage)
-            self._dispatch_2d(k.reduce_max_trace, "st_reduce_max_trace", tensorIn=self._base,
-                              maxTrace=self._max_trace.storage, dim=self._dim)
-            self._dispatch_2d(k.normalize_base, "st_normalize_base", tensor=self._base,
-                              maxTrace=self._max_trace.storage, dim=self._dim)
+            self._dispatch_2d(k.reduce_max_trace, "st_reduce_max_trace", threads,
+                              tensorIn=self._base, maxTrace=self._max_trace.storage, dim=dim)
+            self._dispatch_2d(k.normalize_base, "st_normalize_base", threads,
+                              tensor=self._base, maxTrace=self._max_trace.storage, dim=dim)
 
-            self._dispatch_2d(k.clear_accum, "st_clear_accum", accum=self._accum, dim=self._dim)
+            self._dispatch_2d(k.clear_accum, "st_clear_accum", threads, accum=self._accum, dim=dim)
             current, sigma_accum = src, 0.0
             for level in range(self.num_levels):
                 target_sigma = self.sigma_base ** level
                 sigma_inc = math.sqrt(max(1e-6, target_sigma ** 2 - sigma_accum ** 2))
                 freq_sq = (OMEGA_CALIBRATION / target_sigma) ** 2
                 following = self._cascade[level % 2]
-                self._blur(current, following, sigma_inc)
-                self._dispatch_2d(k.dog_band, "st_dog_band", cur=current, nxt=following,
-                                  bandOut=self._band, dim=self._dim)
+                self._blur(current, following, sigma_inc, dim, threads)
+                self._dispatch_2d(k.dog_band, "st_dog_band", threads, cur=current, nxt=following,
+                                  bandOut=self._band, dim=dim)
                 if level > 0:
-                    self._blur(self._band, self._band, target_sigma * 2.0)
-                self._blur(self._base, self._integrated, self.rho_factor * target_sigma)
-                self._dispatch_2d(k.accumulate_level, "st_accumulate_level", band=self._band,
-                                  intTensor=self._integrated, accum=self._accum, dim=self._dim,
-                                  gamma=float(self.gamma), freq_sq=float(freq_sq))
+                    self._blur(self._band, self._band, target_sigma * 2.0, dim, threads)
+                self._blur(self._base, self._integrated, self.rho_factor * target_sigma, dim, threads)
+                self._dispatch_2d(k.accumulate_level, "st_accumulate_level", threads,
+                                  band=self._band, intTensor=self._integrated, accum=self._accum,
+                                  dim=dim, gamma=float(self.gamma), freq_sq=float(freq_sq))
                 current, sigma_accum = following, target_sigma
-            self._dispatch_2d(k.finalize, "st_finalize", accum=self._accum, fieldOut=dst,
-                              dim=self._dim, min_energy=float(MIN_ENERGY))
+            self._dispatch_2d(k.finalize, "st_finalize", threads, accum=self._accum,
+                              fieldOut=dst, dim=dim, min_energy=float(MIN_ENERGY))
 
     def compute(self, image_srgb: np.ndarray) -> np.ndarray:
         """``(H, W, 3)`` float32 (Sxx, Sxy, Syy) of an ``(H, W, >=3)`` raw sRGB image."""
@@ -158,12 +167,13 @@ class StructureTensor(ComputePass):
         """One rgba16_float field texture per target texture, all on the GPU."""
         fields = {index: self.device.create_texture(
             type=spy.TextureType.texture_2d, format=spy.Format.rgba16_float,
-            width=self.width, height=self.height, usage=_TEXTURE_USAGE,
-            label=f"structure_tensor_{index}") for index in targets}
+            width=int(targets[index].width), height=int(targets[index].height),
+            usage=_TEXTURE_USAGE, label=f"structure_tensor_{index}") for index in targets}
         indices = list(targets)
         for start in range(0, len(indices), _SCENE_CHUNK):
             with self._commands.recording("structure_tensor_scene"):
                 for index in indices[start:start + _SCENE_CHUNK]:
-                    self.record(targets[index], fields[index])
+                    src = targets[index]
+                    self.record(src, fields[index], width=int(src.width), height=int(src.height))
             self.runtime.wait_for_idle()
         return fields

@@ -429,9 +429,13 @@ class TrainingApplication:
         self._stream_targets = args.image_residency == "stream"
         structure = self._densify_mode == DensificationMode.STRUCTURE_AWARE
         module = _module_for_reflection(self.device, session)
+        train_pixels = sum(
+            scene.colmapScene.images[i].camera.image_size[0]
+            * scene.colmapScene.images[i].camera.image_size[1]
+            for i in scene.train_indices
+        )
         target_bytes = 0 if self._stream_targets else (
-            len(scene.train_indices) * scene.width * scene.height
-            * (4 + (8 if structure else 0)))
+            train_pixels * (4 + (8 if structure else 0)))
 
         def cost(capacity: int) -> int:
             shape = {"max_splats": capacity, "width": scene.width,
@@ -473,7 +477,8 @@ class TrainingApplication:
         resident_fields = (self._densify_mode == DensificationMode.STRUCTURE_AWARE
                            and not self._stream_targets)
         bytes_per_pixel = 4 + (8 if resident_fields else 0)
-        planned_bytes = len(indices) * self._sceneContext.width * self._sceneContext.height * bytes_per_pixel
+        total_pixels = sum(targets[i].shape[0] * targets[i].shape[1] for i in indices)
+        planned_bytes = total_pixels * bytes_per_pixel
         where = "host RAM" if self._stream_targets else "GPU"
         print(f"[memory] {len(indices)} training targets"
               f"{'/structure fields' if resident_fields else ''} on {where}: "

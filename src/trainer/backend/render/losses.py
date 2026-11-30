@@ -38,10 +38,13 @@ class ImageLoss(ComputePass):
     def image_gradient(self) -> spy.Texture:
         return self._r.image_gradient
 
-    def record(self, *, rendered: spy.Texture, target: spy.Texture, stbn_kwargs: dict) -> None:
+    def record(self, *, rendered: spy.Texture, target: spy.Texture, stbn_kwargs: dict,
+               width: int | None = None, height: int | None = None) -> None:
         config, r = self.config, self._r
-        threads = [self._width, self._height, 1]
-        dims = spy.uint2(self._width, self._height)
+        w = self._width if width is None else int(width)
+        h = self._height if height is None else int(height)
+        threads = [w, h, 1]
+        dims = spy.uint2(w, h)
         if config.ssim_weight > 0:
             with self._marker_group("ssim_maps"):
                 self._dispatch(self._k.ssim_maps, "ssim_maps",

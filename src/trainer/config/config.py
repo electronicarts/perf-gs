@@ -60,6 +60,24 @@ class LossConfig:
 
 
 @dataclass(frozen=True)
+class GeometrySupervisionConfig:
+    """Rendered-depth, normal, and curvature supervision policy (DRGSplat)."""
+
+    depth_weight: float = 0.0
+    normal_weight: float = 0.0
+    curvature_weight: float = 0.0
+    depth_scale: float = 1.0
+    model: str = "zipdepth"
+    model_path: str = ""
+
+    @property
+    def enabled(self) -> bool:
+        return (self.depth_weight > 0.0
+                or self.normal_weight > 0.0
+                or self.curvature_weight > 0.0)
+
+
+@dataclass(frozen=True)
 class RegularizationConfig:
     """Per-primitive opacity/scale regularization weights."""
     opacity_weight: float = 0.0

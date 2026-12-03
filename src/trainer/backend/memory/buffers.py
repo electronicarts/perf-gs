@@ -192,6 +192,18 @@ class LossResources:
 
 
 @dataclass
+class GeometryResources:
+    """Buffers and textures for rendered-depth/normal/curvature supervision (None when off)."""
+    rendered_depth: spy.Texture       # rgba32_float: (D_exp, alpha, D_acc, 0)
+    target_geometry: spy.Texture      # rgba32_float: (D_pred, conf_d, oct_n.x, oct_n.y)
+    geom_adjoint: spy.Texture         # rgba32_float: derivative adjoints
+    depth_gradient: spy.Texture       # rgba32_float: (dL/dD_acc, dL/dA, dL/dD, 0)
+    depth_checkpoints: spy.NDBuffer   # uint2 [max_buckets * TILE_AREA], fp32 (T, D_acc)
+    grad_depth_vs: spy.NDBuffer       # fixed_t [max_splats], direct view-z seed
+
+
+
+@dataclass
 class DensificationResources:
     grad_mean_2d_mag: spy.NDBuffer
     visibility_count: spy.NDBuffer
@@ -282,6 +294,7 @@ class GaussianBuffers:
     mip: MipResources | None = None
     eta: EtaResources | None = None
     structure: StructureSplitResources | None = None
+    geometry: GeometryResources | None = None
 
     @property
     def num_tiles(self) -> int:
@@ -440,6 +453,7 @@ def allocate(
     max_sort_pairs: int = DEFAULT_MAX_SORT_PAIRS,
     sh_rest_floats: int = 0,
     structure_aware: bool = False,
+    geometry_supervision: bool = False,
     _allocator=None,
 ) -> GaussianBuffers:
     """Allocate everything forward, backward, Adam and densification use."""
@@ -553,6 +567,21 @@ def allocate(
             moment_planes=moment_planes,
         )
 
+    geometry = None
+    if geometry_supervision:
+        grad_depth_vs = allocator.fixed_buffer("geometry.grad_depth_vs", max_splats)
+        fixed_bytes = 8 if fixed_dtype == "int64_t" else 4
+        grad_depth_vs.copy_from_numpy(np.zeros(max_splats, dtype=f"int{fixed_bytes * 8}"))
+        geometry = GeometryResources(
+            rendered_depth=allocator.tex(spy.Format.rgba32_float, "geometry.rendered_depth"),
+            target_geometry=allocator.tex(spy.Format.rgba32_float, "geometry.target_geometry"),
+            geom_adjoint=allocator.tex(spy.Format.rgba32_float, "geometry.geom_adjoint"),
+            depth_gradient=allocator.tex(spy.Format.rgba32_float, "geometry.depth_gradient"),
+            depth_checkpoints=allocator.typed_buffer(
+                "geometry.depth_checkpoints", "uint2", max_buckets * TILE_AREA),
+            grad_depth_vs=grad_depth_vs,
+        )
+
     max_clusters = ceil_div(max_splats, CLUSTER_SIZE)
     raster = RasterResources(
         projected_2d=projected_2d,
@@ -582,6 +611,7 @@ def allocate(
         primitive=primitive, scan=scan, sort=sort, raster=raster, sh=sh,
         backward=backward, gradients=gradients, loss=loss, adam=adam,
         densification=densification, mip=mip, eta=eta, structure=structure,
+        geometry=geometry,
     )
 
 

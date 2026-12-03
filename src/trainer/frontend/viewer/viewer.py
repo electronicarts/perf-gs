@@ -18,6 +18,7 @@ from trainer.backend.compute.device import SHADERS_DIR
 from trainer.backend.compute.gpu import GpuRuntime
 from trainer.backend.render.pipeline import TrainingPipeline
 from trainer.config.config import AppearanceConfig, RasterConfig
+from trainer.config.config_types import VisualizationMode
 from trainer.data.dataset import Camera
 from trainer.frontend.reporting.error_log import report_exception
 from trainer.frontend.viewer.session import ERROR, MODE_HUB, Session
@@ -445,6 +446,8 @@ class Viewer:
         self.state = state if state is not None else Session()
         self._hub = self.state.mode == MODE_HUB
         self._show_camera_controls = not self._hub
+        self._vis_modes: tuple[VisualizationMode, ...] = tuple(VisualizationMode)
+        self._vis_index = 0
         self._scene_dirty = threading.Event()
         self._scene_dirty.set()
         self._last_scene_s = 0.0
@@ -767,16 +770,37 @@ class Viewer:
         self._rig.cam.set_ref_up_to_current()
         print("[Viewer] up reference set to current view")
 
+    @property
+    def visualization_mode(self) -> VisualizationMode:
+        return self._vis_modes[self._vis_index]
+
+    def visualization_labels(self) -> tuple[str, ...]:
+        return tuple(mode.label for mode in self._vis_modes)
+
+    def select_visualization_mode(self, index: int) -> None:
+        new_index = int(index) % len(self._vis_modes)
+        if new_index != self._vis_index:
+            self._vis_index = new_index
+            self.invalidate_scene()
+
+    def _active_display_texture(self) -> spy.Texture:
+        if self.visualization_mode is VisualizationMode.RGB:
+            return self._pipeline.buffers.raster.output_image
+        return self._pipeline.geometry_visualizer().vis_image
+
     def _save_frame(self) -> None:
         """Write the last rendered frame to a PNG for offline diffing against the eval output."""
         try:
             from PIL import Image
-            img = self._pipeline.read_output_image()[..., :3]
+            with self.gpu_lock:
+                img = self._active_display_texture().to_numpy()[..., :3]
             png = (np.clip(img, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
             name = self._rig.current_name()
             label = (f"{self._rig.set_label}cam_" + name.replace("/", "_").replace("\\", "_")
                      if self._rig.index >= 0 else "freefly")
-            path = os.path.abspath(f"viewer_grab_{label}.png")
+            mode_suffix = ("" if self.visualization_mode is VisualizationMode.RGB
+                           else f"_{self.visualization_mode.value}")
+            path = os.path.abspath(f"viewer_grab_{label}{mode_suffix}.png")
             Image.fromarray(png, mode="RGB").save(path)
             print(f"[Viewer] saved frame for {name} -> {path}")
         except Exception as e:  # noqa: BLE001 - a failed grab must not stop the loop
@@ -846,13 +870,6 @@ class Viewer:
         def has_scene() -> bool:
             return not self._hub or view.trainable or view.has_result
 
-        if self._hub:
-            panel.checkbox("Camera controls and shortcuts", False,
-                           lambda enabled: setattr(self, "_show_camera_controls", enabled), visible=has_scene)
-
-        def camera_controls_open() -> bool:
-            return has_scene() and self._show_camera_controls
-
         viewer_section(panel, CameraControls(
             sets=self._rig.set_names,
             set_selection=lambda: self._rig.set_index,
@@ -863,7 +880,18 @@ class Viewer:
             label=self._rig.label,
             speed=lambda: self._rig.cam.speed,
             fovy=lambda: self._rig.fovy,
-        ), visible=camera_controls_open)
+            visualization_modes=self.visualization_labels,
+            visualization_selection=lambda: self._vis_index,
+            select_visualization=self.select_visualization_mode,
+        ), visible=has_scene)
+
+        if self._hub:
+            panel.checkbox("Keyboard shortcuts", False,
+                           lambda enabled: setattr(self, "_show_camera_controls", enabled), visible=has_scene)
+
+        def camera_controls_open() -> bool:
+            return has_scene() and self._show_camera_controls
+
         controls_section(panel, keys.describe(), visible=camera_controls_open)
         diagnostics_section(panel, view, actions, show=lambda: view.show_log)
         return panel
@@ -938,13 +966,24 @@ class Viewer:
                 enc = batch.encoder
                 if self._has_data:
                     now = time.perf_counter()
+                    vis_mode = self.visualization_mode
+                    vis_pass = (None if vis_mode is VisualizationMode.RGB
+                                else self._pipeline.geometry_visualizer())
                     if self._scene_due(now):
                         camera = self._rig.camera(self.width, self.height, w / h)
                         with self._pipeline.commands.attached(batch):
                             self._pipeline.rasterize(camera)
+                            if vis_pass is not None:
+                                vis_pass.record(
+                                    self._pipeline.rasterizer,
+                                    vis_mode,
+                                    self._pipeline.extinction_hardness,
+                                )
                         self._scene_dirty.clear()
                         self._last_scene_s = now
-                    enc.blit(surface_tex, self._pipeline.buffers.raster.output_image)
+                    display_tex = (self._pipeline.buffers.raster.output_image
+                                   if vis_pass is None else vis_pass.vis_image)
+                    enc.blit(surface_tex, display_tex)
                 else:
                     enc.clear_texture_float(surface_tex, clear_value=BACKDROP)
                 ui.begin(w, h, window)

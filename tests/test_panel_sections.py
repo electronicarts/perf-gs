@@ -611,6 +611,35 @@ def test_the_viewer_section_switches_between_eval_and_train_cameras() -> None:
     assert recorder.names == ["select_set"]
 
 
+def test_the_viewer_section_exposes_visualization_mode_dropdown() -> None:
+    panel, recorder = RecordingPanel(), Recorder()
+    viewer_section(panel, _camera_controls(select_visualization=recorder.action("select_vis")))
+    vis_combo = panel.only("combo", caption="  visualization mode")
+    assert vis_combo.shown
+    items = vis_combo.info["items"]
+    labels = list(items() if callable(items) else items)
+    assert labels == ["Color (RGB)", "Depth", "Surface Normals"]
+    vis_combo.change(1)
+    assert recorder.names == ["select_vis"]
+
+
+def test_geometry_supervision_controls_are_editable_in_configuration() -> None:
+    session = _session()
+    panel, view, _ = build(session, "configuration")
+    ready(session)
+    session.toggle_config_detail(True)
+    view.sample()
+    depth_cb = panel.only("checkbox", caption="  Enable depth supervision")
+    normal_cb = panel.only("checkbox", caption="  Enable normal supervision")
+    assert depth_cb.shown and normal_cb.shown
+    assert not session.setup.get("depth_supervision")
+    assert not session.setup.get("normal_supervision")
+    depth_cb.change(True)
+    normal_cb.change(True)
+    assert session.setup.get("depth_supervision") is True
+    assert session.setup.get("normal_supervision") is True
+
+
 def test_the_set_picker_hides_until_there_is_a_choice() -> None:
     panel = RecordingPanel()
     viewer_section(panel, _camera_controls(sets=lambda: []))

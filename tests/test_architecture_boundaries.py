@@ -44,6 +44,7 @@ def test_capability_resources_are_real_dataclasses() -> None:
         buffers.ScanResources,
         buffers.DensificationResources,
         buffers.EtaResources,
+        buffers.GeometryResources,
     ):
         assert hasattr(capability, "__dataclass_fields__")
 
@@ -56,6 +57,9 @@ def test_pipeline_configuration_is_responsibility_scoped() -> None:
         "extinction_hardness",)
     assert tuple(config.LossConfig.__dataclass_fields__) == (
         "alpha_weight", "ssim_weight", "l2_weight")
+    assert tuple(config.GeometrySupervisionConfig.__dataclass_fields__) == (
+        "depth_weight", "normal_weight", "curvature_weight",
+        "depth_scale", "model", "model_path")
     assert tuple(config.RegularizationConfig.__dataclass_fields__) == (
         "opacity_weight", "scale_weight")
 
@@ -138,16 +142,20 @@ def test_backend_compute_passes_share_base_and_densifier_hierarchy() -> None:
     from trainer.backend.optimize.adam import AdamOptimizer
     from trainer.backend.optimize.regularization import Regularizer
     from trainer.backend.render.backward import RasterBackward
+    from trainer.backend.render.geometry import GeometrySupervision, GeometryVisualizer
     from trainer.backend.render.losses import ImageLoss
     from trainer.backend.render.mip_filter import MipFilter
     from trainer.backend.render.rasterizer import Rasterizer
 
     recordable = (
-        Rasterizer, ImageLoss, RasterBackward, MipFilter,
+        Rasterizer, ImageLoss, RasterBackward, MipFilter, GeometryVisualizer,
         Regularizer, AdamOptimizer,
         MortonReorder, SimpleDensifier, StructureDensifier, StructureTensor, RemovalPruner,
     )
-    multi_op = (PrefixScan, RadixSort, ArenaCommitter, DensifyStatistics, OpacityReset)
+    multi_op = (
+        PrefixScan, RadixSort, ArenaCommitter, DensifyStatistics,
+        OpacityReset, GeometrySupervision,
+    )
 
     for cls in (*recordable, *multi_op):
         assert issubclass(cls, ComputePass), cls.__name__

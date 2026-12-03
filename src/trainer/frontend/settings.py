@@ -16,7 +16,12 @@ from trainer.config.config import (
     ShaderSpecialization,
     StbnConfig,
 )
-from trainer.config.config_types import DensificationMode, LearningRateRecipe, SplatKernel
+from trainer.config.config_types import (
+    DensificationMode,
+    DepthPriorModel,
+    LearningRateRecipe,
+    SplatKernel,
+)
 
 # Widget kinds, derived from a Setting's own declaration (see :attr:`Setting.kind`).
 INT = "int"
@@ -29,6 +34,7 @@ GROUPS: tuple[tuple[str, str], ...] = (
     ("schedule", "SCHEDULE"),
     ("densify", "DENSIFICATION"),
     ("loss", "LOSS"),
+    ("geometry", "DEPTH & NORMALS"),
     ("appearance", "APPEARANCE"),
     ("perf", "PERFORMANCE"),
     ("eval", "EVALUATION"),
@@ -190,6 +196,30 @@ SETTINGS: tuple[Setting, ...] = (
                  "counter: it feeds the viewer's LOSS graph and the log lines. "
                  "0 = off (no samples, empty graph).",
             minimum=0, maximum=10_000, speed=10, note="0 = off"),
+
+    Setting("depth_supervision", "Enable depth supervision", "geometry", bool, default=False,
+            about="Regularize rendered expected depth against aligned monocular or ground-truth depth.",
+            help="Enable DRGSplat rendered-depth supervision (default: off)."),
+    Setting("normal_supervision", "Enable normal supervision", "geometry", bool, default=False,
+            about="Regularize depth-derived surface normals against monocular or ground-truth normals.",
+            help="Enable DRGSplat depth-derived surface-normal supervision (default: off)."),
+    Setting("lambda_depth", "depth loss weight", "geometry", float, default=0.2,
+            about="Weight of the confidence-weighted L1 depth loss when depth supervision is on.",
+            help="Weight of the DRGSplat L1 depth loss when --depth-supervision is enabled.",
+            minimum=0.0, maximum=5.0, speed=0.01, fmt="%.3f", note="when depth is on"),
+    Setting("lambda_normal", "normal loss weight", "geometry", float, default=0.1,
+            about="Weight of the L1 + cosine surface-normal loss when normal supervision is on.",
+            help="Weight of the DRGSplat surface-normal loss when --normal-supervision is enabled.",
+            minimum=0.0, maximum=5.0, speed=0.01, fmt="%.3f", note="when normal is on"),
+    Setting("lambda_curvature", "curvature loss weight", "geometry", float, default=0.05,
+            about="Uncertainty-aware curvature regularization weight when depth supervision is on.",
+            help="Weight of the DRGSplat uncertainty-aware curvature loss when --depth-supervision is on.",
+            minimum=0.0, maximum=2.0, speed=0.005, fmt="%.3f", note="0 = off"),
+    Setting("depth_model", "depth prior model", "geometry", str,
+            default=DepthPriorModel.ZIPDEPTH.value,
+            choices=tuple(m.value for m in DepthPriorModel),
+            about="Lightweight zero-shot ZipDepth (6.1M), or precomputed scene depth/normal maps.",
+            help="Geometry prior source: 'zipdepth' (default) or 'precomputed'."),
 
     Setting("sh_degree", "SH degree", "appearance", int, default=2,
             about="View-dependent colour (spherical harmonics) for shine and "

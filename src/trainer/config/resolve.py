@@ -11,6 +11,7 @@ from trainer.config.config import (
     AdamLRs,
     AppearanceConfig,
     DensifyConfig,
+    GeometrySupervisionConfig,
     LossConfig,
     RasterConfig,
     RegularizationConfig,
@@ -47,6 +48,19 @@ def shader_specialization(args: argparse.Namespace) -> ShaderSpecialization:
     )
 
 
+def _geometry(args: argparse.Namespace, scene_extent: float) -> GeometrySupervisionConfig:
+    depth_on = bool(getattr(args, "depth_supervision", False))
+    normal_on = bool(getattr(args, "normal_supervision", False))
+    return GeometrySupervisionConfig(
+        depth_weight=float(args.lambda_depth) if depth_on else 0.0,
+        normal_weight=float(args.lambda_normal) if normal_on else 0.0,
+        curvature_weight=float(args.lambda_curvature) if depth_on else 0.0,
+        depth_scale=max(float(scene_extent), 1e-4),
+        model=str(getattr(args, "depth_model", "zipdepth")),
+        model_path=str(getattr(args, "depth_model_path", "")),
+    )
+
+
 @dataclass(frozen=True)
 class RunConfig:
     """Every config object of one run, resolved from its arguments and scene extent."""
@@ -55,6 +69,7 @@ class RunConfig:
     schedule: ScheduleConfig
     raster: RasterConfig
     loss: LossConfig
+    geometry: GeometrySupervisionConfig
     regularization: RegularizationConfig
     appearance: AppearanceConfig
     stbn: StbnConfig
@@ -83,6 +98,7 @@ class RunConfig:
                              else RasterConfig.kernel_size),
             ),
             loss=loss,
+            geometry=_geometry(args, scene_extent),
             regularization=RegularizationConfig(opacity_weight=args.opacity_reg,
                                                 scale_weight=args.scale_reg),
             appearance=AppearanceConfig(sh_degree=args.sh_degree,

@@ -137,6 +137,8 @@ class TrainingApplication:
         self.error_log: ErrorLog | None = None
         self.target_textures: dict[int, Any] = {}
         self.structure_textures: dict[int, Any] = {}
+        self.geometry_textures: dict[int, Any] = {}
+        self._precomputed_geometry_packs: dict[int, np.ndarray] | None = None
         self._stream_targets = False
         self._memory_summary: dict = {}
         self.learning_rate_schedule: LearningRateSchedule | None = None
@@ -260,6 +262,8 @@ class TrainingApplication:
         self.targets = None
         self.target_textures = {}
         self.structure_textures = {}
+        self.geometry_textures = {}
+        self._precomputed_geometry_packs = None
         self.scene_context = None
         self.config = None              # re-resolved by _prepare_scene
         self.profiler = None            # already closed by _run_training_and_post
@@ -361,6 +365,11 @@ class TrainingApplication:
                 "structure_fields_bytes": sum(
                     field.memory_usage.device for field in self.structure_textures.values() if isinstance(field, spy.Texture)),
             }
+            if self.geometry_textures:
+                summary["host_ram"]["packed_geometry_targets_bytes"] = sum(
+                    target.nbytes for target in self.geometry_textures.values() if isinstance(target, np.ndarray))
+                summary["gpu_view_cache"]["geometry_targets_bytes"] = sum(
+                    target.memory_usage.device for target in self.geometry_textures.values() if isinstance(target, spy.Texture))
         print(f"[memory] peak sort pairs {peak_pairs:,} of "
               f"{pipeline.max_sort_pairs:,}; pipeline buffers {owned / GIB:.2f} GiB{vram}")
         if overflows:
@@ -428,15 +437,18 @@ class TrainingApplication:
         args = self.args
         self._stream_targets = args.image_residency == "stream"
         structure = self._densify_mode == DensificationMode.STRUCTURE_AWARE
+        geometry = self._config.geometry.enabled
         module = _module_for_reflection(self.device, session)
         target_bytes = 0 if self._stream_targets else (
             len(scene.train_indices) * scene.width * scene.height
-            * (4 + (8 if structure else 0)))
+            * (4 + (8 if structure else 0) + (16 if geometry else 0)))
 
         def cost(capacity: int) -> int:
             shape = {"max_splats": capacity, "width": scene.width,
                      "height": scene.height, "sh_degree": args.sh_degree}
-            total = estimate_pipeline_bytes(module, structure_aware=structure, max_sort_pairs=args.max_sort_pairs, **shape)
+            total = estimate_pipeline_bytes(
+                module, structure_aware=structure, geometry_supervision=geometry,
+                max_sort_pairs=args.max_sort_pairs, **shape)
             if not args.no_viewer:
                 total += estimate_pipeline_bytes(module, viewer_only=True, **shape)
             return total + target_bytes
@@ -489,6 +501,34 @@ class TrainingApplication:
             }
 
         self.structure_textures = self._structure_fields()
+        self.geometry_textures = self._geometry_targets()
+
+    def _geometry_targets(self) -> dict[int, Any]:
+        """Monocular or precomputed depth/normal targets for each training view (empty when off)."""
+        geom_cfg = self._config.geometry
+        if not geom_cfg.enabled or self._pipeline.geometry_targets is None:
+            return {}
+        packed_by_cam = self._precomputed_geometry_packs
+        if packed_by_cam is None:
+            from trainer.data.geometry_priors import prepare_scene_geometry_targets
+
+            scene = self._sceneContext
+            packed_by_cam = prepare_scene_geometry_targets(
+                scene_dir=self.args.scene,
+                colmap_scene=scene.colmapScene,
+                train_indices=scene.train_indices,
+                targets_srgb=self._targets.srgb,
+                width=scene.width,
+                height=scene.height,
+                model_name=geom_cfg.model,
+                model_path=geom_cfg.model_path,
+            )
+        if self._stream_targets:
+            return dict(packed_by_cam)
+        return {
+            i: self._pipeline.geometry_targets.upload(packed)
+            for i, packed in packed_by_cam.items()
+        }
 
     def _structure_fields(self) -> dict[int, Any]:
         """Structure-tensor field of each training view, built from its target.
@@ -595,6 +635,7 @@ class TrainingApplication:
             config=self._config,
             target_textures=self.target_textures,
             structure_textures=self.structure_textures,
+            geometry_textures=self.geometry_textures,
             learning_rate_scheduler=self._learning_rate_schedule, # THis should not be an individual attribute
             extinction_hardness_scheduler=self.extinction_hardness_schedule, # same for this
             appearance_scheduler=self._appearance_schedule,
@@ -808,6 +849,7 @@ class TrainingLoop:
         target_textures: dict[int, Any],
         structure_textures: dict[int, Any],
         learning_rate_scheduler: LearningRateSchedule,
+        geometry_textures: dict[int, Any] | None = None,
         extinction_hardness_scheduler: ExtinctionHardnessSchedule | None = None,
         appearance_scheduler: AppearanceSchedule | None = None,
         paths: RunPaths,
@@ -820,6 +862,7 @@ class TrainingLoop:
         self.densify_config = config.densify
         self.target_textures = target_textures
         self.structure_textures = structure_textures
+        self.geometry_textures = geometry_textures or {}
         self.learning_rates = learning_rate_scheduler
         self.extinction_hardness_schedule: ExtinctionHardnessSchedule | None = extinction_hardness_scheduler
         self.appearance_schedule: AppearanceSchedule | None = appearance_scheduler
@@ -999,6 +1042,10 @@ class TrainingLoop:
 
     def _prepare_iteration(self, context: IterationContext) -> None:
         self.runtime.pipeline.targets.select(self.target_textures[context.camera_index])
+        if self.geometry_textures and self.runtime.pipeline.geometry_targets is not None:
+            self.runtime.pipeline.geometry_targets.select(
+                self.geometry_textures[context.camera_index]
+            )
 
         if context.step_number == 1:
             print(f"[determinism] iter 1 cam_idx={context.camera_index} (should match across same-seed runs)")

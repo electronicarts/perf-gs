@@ -26,6 +26,11 @@ from trainer.backend.memory.primitive_io import PrimitiveIO, gaussian_records
 from trainer.backend.optimize.adam import AdamOptimizer
 from trainer.backend.optimize.regularization import Regularizer
 from trainer.backend.render.backward import RasterBackward
+from trainer.backend.render.geometry import (
+    GeometrySupervision,
+    GeometryTargets,
+    GeometryVisualizer,
+)
 from trainer.backend.render.losses import ImageLoss
 from trainer.backend.render.mip_filter import MipFilter
 from trainer.backend.render.rasterizer import Rasterizer
@@ -35,6 +40,7 @@ from trainer.common.sh import sh_degree_from_rest_floats, sh_rest_coeffs
 from trainer.config.config import (
     AdamLRs,
     AppearanceConfig,
+    GeometrySupervisionConfig,
     IterationContextualVariables,
     LossConfig,
     RasterConfig,
@@ -62,6 +68,7 @@ def default_sort_pairs(max_splats: int, viewer_only: bool = False) -> int:
 
 def estimate_pipeline_bytes(module: spy.Module, *, max_splats: int, width: int,
                             height: int, sh_degree: int, structure_aware: bool = False,
+                            geometry_supervision: bool = False,
                             viewer_only: bool = False, max_sort_pairs: int | None = None) -> int:
     """Base GPU bytes a pipeline of this shape allocates (no GPU work)."""
     sizes = {"max_splats": max_splats, "width": width, "height": height,
@@ -69,6 +76,7 @@ def estimate_pipeline_bytes(module: spy.Module, *, max_splats: int, width: int,
              "sh_rest_floats": sh_rest_coeffs(sh_degree) * 3}
     if not viewer_only:
         sizes["structure_aware"] = structure_aware
+        sizes["geometry_supervision"] = geometry_supervision
     return buffers.estimate_allocation_bytes(module, viewer_only=viewer_only, **sizes)
 
 
@@ -89,6 +97,7 @@ class TrainingPipeline:
         gpu_lock: contextlib.AbstractContextManager | None = None,
         raster_config: RasterConfig | None = None,
         loss_config: LossConfig | None = None,
+        geometry_config: GeometrySupervisionConfig | None = None,
         regularization_config: RegularizationConfig | None = None,
         appearance_config: AppearanceConfig | None = None,
         stbn_config: StbnConfig | None = None,
@@ -119,6 +128,7 @@ class TrainingPipeline:
             raster_config = replace(raster_config, cluster_cull=False)
         self.raster_config = raster_config
         self.loss_config = loss_config or LossConfig()
+        self.geometry_config = geometry_config or GeometrySupervisionConfig()
         self.regularization_config = regularization_config or RegularizationConfig()
         rest = (initial_state or {}).get("features_rest")
         if appearance_config is None and rest is not None and "active_sh_degree" in initial_state:
@@ -129,6 +139,7 @@ class TrainingPipeline:
         self.use_flat_bucket_backward = use_flat_bucket_backward
         self._sh_rest_floats = sh_rest_coeffs(self.appearance_config.sh_degree) * 3
         self._structure_aware = densify_mode == DensificationMode.STRUCTURE_AWARE
+        self._geometry_supervision = (not viewer_only) and self.geometry_config.enabled
 
         self.stbn = (StbnMask.disabled(device) if viewer_only
                      else StbnMask.for_config(device, self.stbn_config))
@@ -152,6 +163,7 @@ class TrainingPipeline:
                      max_sort_pairs=self.max_sort_pairs, sh_rest_floats=self._sh_rest_floats)
         if not self.viewer_only:
             sizes["structure_aware"] = self._structure_aware
+            sizes["geometry_supervision"] = self._geometry_supervision
         return sizes
 
     def _allocate(self) -> buffers.GaussianBuffers:
@@ -176,6 +188,8 @@ class TrainingPipeline:
             width=self.width, height=self.height, num_tiles_x=b.num_tiles_x,
             num_tiles_y=b.num_tiles_y, capacity=capacity)
         self.targets = self.loss = self.backward = self.regularizer = None
+        self.geometry_targets = self.geometry = None
+        self._geometry_visualizer: GeometryVisualizer | None = None
         self.optimizer = self.densify_stats = self.mip_filter = self.opacity_reset = None
         self.simple_densifier = self.structure_densifier = self.morton = None
         self.removal_pruner = None
@@ -187,13 +201,28 @@ class TrainingPipeline:
                                     self.width, self.height)
         self.loss = ImageLoss(commands, kernels, resources=b.loss, width=self.width,
                               height=self.height, config=self.loss_config)
+        if b.geometry is not None:
+            self.geometry_targets = GeometryTargets(
+                self.device, commands, b.geometry.target_geometry,
+                self.width, self.height,
+            )
+            self.geometry = GeometrySupervision(
+                commands, kernels, rasterizer=self.rasterizer,
+                primitive=b.primitive, raster=b.raster, backward=b.backward,
+                gradients=b.gradients, resources=b.geometry,
+                config=self.geometry_config, width=self.width,
+                height=self.height, capacity=capacity,
+                per_splat=self.use_persplat_backward,
+                per_bucket=self.use_flat_bucket_backward,
+            )
         self.backward = RasterBackward(
             commands, kernels, rasterizer=self.rasterizer, primitive=b.primitive,
             raster=b.raster, backward=b.backward, gradients=b.gradients,
             image_gradient=b.loss.image_gradient, tracking=b.densification, sh=b.sh,
             scan=self.scan, capacity=capacity, max_sort_pairs=self.max_sort_pairs,
             per_splat=self.use_persplat_backward, per_bucket=self.use_flat_bucket_backward,
-            stbn_compacted=self.stbn_config.backward_compacted)
+            stbn_compacted=self.stbn_config.backward_compacted,
+            geometry=self.geometry)
         self.regularizer = Regularizer(
             commands, kernels, primitive=b.primitive, gradients=b.gradients,
             cluster_visible=visible, config=self.regularization_config, capacity=capacity)
@@ -272,6 +301,8 @@ class TrainingPipeline:
         if not self.viewer_only and reset_optimizer:
             self.optimizer.clear_state()
             self.optimizer.reset()
+            if self.geometry is not None:
+                self.geometry.zero_grad()
         if self.buffers.sh_enabled:
             if (not self.viewer_only and reset_optimizer) or features_rest is None:
                 self.primitives.clear_features_rest()
@@ -306,12 +337,19 @@ class TrainingPipeline:
 
     def record_forward(self, camera: Camera, contextual: IterationContextualVariables) -> None:
         self.rasterizer.record(camera, contextual)
+        if self.geometry is not None:
+            self.geometry.record_forward(contextual.hardness_value)
 
     def record_loss(self, contextual: IterationContextualVariables) -> None:
+        stbn_kwargs = self._stbn_kwargs(contextual)
         self.targets.flush()
         self.loss.record(rendered=self.buffers.raster.output_image,
                          target=self.targets.active,
-                         stbn_kwargs=self._stbn_kwargs(contextual))
+                         stbn_kwargs=stbn_kwargs)
+        if self.geometry is not None:
+            self.geometry_targets.flush()
+            self.geometry.record_loss(target=self.geometry_targets.active,
+                                      stbn_kwargs=stbn_kwargs)
 
     def record_backward(self, contextual: IterationContextualVariables) -> None:
         self.backward.record(contextual, self._stbn_kwargs(contextual))
@@ -364,6 +402,32 @@ class TrainingPipeline:
     def read_output_image(self) -> np.ndarray:
         with self.gpu_lock:
             return self.buffers.raster.output_image.to_numpy()
+
+    def geometry_visualizer(self) -> GeometryVisualizer:
+        """Lazily allocate the render-only depth & normal pass when requested."""
+        if self._geometry_visualizer is None:
+            self._geometry_visualizer = GeometryVisualizer(
+                self.device, self.commands, self.kernels,
+                width=self.width, height=self.height,
+            )
+        return self._geometry_visualizer
+
+    def render_geometry(self, camera: Camera) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Render ``camera`` and read back ``(depth, alpha, normals_cam)`` as float32 arrays."""
+        vis = self.geometry_visualizer()
+        contextual = self._current_render_state()
+        with self.commands.recording("render_geometry"):
+            self.rasterizer.record(camera, contextual)
+            vis.record_raw_geometry(self.rasterizer, contextual.hardness_value)
+        self.runtime.wait_for_idle()
+        with self.gpu_lock:
+            depth_rgba = vis.rendered_depth.to_numpy()
+            normal_rgba = vis.vis_image.to_numpy()
+        return (
+            depth_rgba[..., 0].copy(),
+            depth_rgba[..., 1].copy(),
+            normal_rgba[..., :3].copy(),
+        )
 
     def read_bin_debug(self) -> tuple[np.ndarray, np.ndarray, int, int]:
         b, r = self.buffers, self.buffers.raster

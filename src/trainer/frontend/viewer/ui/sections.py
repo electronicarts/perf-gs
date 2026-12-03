@@ -10,6 +10,7 @@ from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 
+from trainer.config.config_types import VisualizationMode
 from trainer.frontend.settings import (
     BOOL,
     CHOICE,
@@ -89,7 +90,7 @@ class Actions:
 
 @dataclass(frozen=True)
 class CameraControls:
-    """Camera readouts + the camera-set and snap-camera selectors."""
+    """Viewport visualization mode, camera readouts, and the camera-set / snap selectors."""
 
     sets: Callable[[], Sequence[str]]
     set_selection: Callable[[], int]
@@ -100,6 +101,11 @@ class CameraControls:
     label: Callable[[], str]
     speed: Callable[[], float]
     fovy: Callable[[], float]
+    visualization_modes: Callable[[], Sequence[str]] = lambda: tuple(
+        m.label for m in VisualizationMode
+    )
+    visualization_selection: Callable[[], int] = lambda: 0
+    select_visualization: Callable[[int], None] = lambda _i: None
 
 
 def header(panel: Panel, view: View) -> None:
@@ -472,9 +478,11 @@ def _loss_trend(history: Sequence[tuple[int, float]]) -> str:
 
 
 def viewer_section(panel: Panel, controls: CameraControls, *, visible=lambda: True) -> None:
-    """Camera: what the viewport is looking through."""
+    """Viewport visualization mode and camera controls."""
     with panel.section("VIEWER", label=titled(
             "VIEWER", lambda: controls.label().split("/")[-1].strip()), visible=visible):
+        panel.combo("  visualization mode", controls.visualization_modes,
+                    controls.visualization_selection, controls.select_visualization)
         panel.combo("  cameras", controls.sets, controls.set_selection, controls.select_set,
                     visible=lambda: len(controls.sets()) > 1)
         panel.combo("  view", controls.names, controls.selection, controls.select)

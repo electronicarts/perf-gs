@@ -95,6 +95,7 @@ class TrainingHub:
         self.app = app
         self._pending_drop: str | None = None
         self._scene_cache: tuple[tuple, ColmapDataset] | None = None
+        self._geometry_cache: tuple[tuple, dict[int, Any]] | None = None
         # NVIDIA's STBN masks carry their own license, so they download only after the user accepts it.
         self._stbn_accepted = False
 
@@ -274,6 +275,7 @@ class TrainingHub:
         from trainer.frontend.reconstruction import classify_dataset
 
         self._scene_cache = None
+        self._geometry_cache = None
         state = self.app._viewer.state
         state.dataset_inspecting(path)
         state.log(f"dropped {path}")
@@ -324,11 +326,21 @@ class TrainingHub:
         state.begin_activity("Preparing training images and GPU buffers")
         self.app.viewer.clear_stop_request()
         state.log(f"preparing training on {scene_dir}")
+
+        geom_packs: dict[int, Any] | None = None
+        if setup.get("depth_supervision") or setup.get("normal_supervision"):
+            try:
+                geom_packs = self._hub_prepare_geometry_priors(scene_dir, setup)
+            except Exception as error:                 # noqa: BLE001
+                self._hub_run_failed("predicting monocular geometry priors", error)
+                return
+
         self.app.viewer.suspend_rendering()
         try:
             self.app._begin_repeat_run()
             # The panel's settings must become the run's args before anything reads them.
             self._apply_hub_setup(setup)
+            self.app._precomputed_geometry_packs = geom_packs
             self.app.prepare_run(scene_dir, self._cached_colmap(scene_dir))
         except Exception as error:                     # noqa: BLE001
             self._hub_run_failed("building the run", error)
@@ -449,10 +461,61 @@ class TrainingHub:
             state.notify("Could not open the folder", ERROR)
             report_exception("[hub] opening the export folder failed", error, state)
 
+    def _hub_prepare_geometry_priors(self, scene_dir: str, setup) -> dict[int, Any]:
+        """Predict and align geometry priors with live panel progress before rendering is suspended."""
+        from trainer.data.geometry_priors import prepare_scene_geometry_targets
+        from trainer.data.targets import TargetDataset
+
+        args = self.app.args
+        model = str(setup.get("depth_model"))
+        model_path = str(getattr(args, "depth_model_path", ""))
+        colmap_scene = self._cached_colmap(scene_dir)
+        if colmap_scene is None:
+            colmap_scene = load_colmap(
+                scene_dir, width=args.width, height=args.height,
+                downsample=args.downsample, init_opacity=args.init_opacity,
+            )
+        width, height = colmap_scene.images[0].camera.image_size
+        stride = max(int(args.eval_holdout_stride), 1)
+        _, train_indices = holdout_split(len(colmap_scene.images), stride, bool(args.eval_holdout))
+
+        key = (
+            Path(scene_dir).resolve(),
+            width,
+            height,
+            bool(args.eval_holdout),
+            stride,
+            model,
+            model_path,
+        )
+        if self._geometry_cache is not None and self._geometry_cache[0] == key:
+            return self._geometry_cache[1]
+
+        state = self.app._viewer.state
+        state.begin_activity(f"Predicting {model} depth & normal priors")
+        targets = TargetDataset(scene=colmap_scene, width=width, height=height, use_alpha=False)
+        packed = prepare_scene_geometry_targets(
+            scene_dir=scene_dir,
+            colmap_scene=colmap_scene,
+            train_indices=train_indices,
+            targets_srgb=targets.srgb,
+            width=width,
+            height=height,
+            model_name=model,
+            model_path=model_path,
+            progress=lambda done, total: state.set_progress(
+                f"Predicting {model} priors ({done}/{total})", done / max(total, 1)
+            ),
+        )
+        self._geometry_cache = (key, packed)
+        state.begin_activity("Preparing training images and GPU buffers")
+        return packed
+
     def _hub_clear_session(self, *, notify: bool = True) -> None:
         """Forget the dataset and the finished run so the hub can start over.
         The window, device, installed tools and log survive."""
         self._scene_cache = None
+        self._geometry_cache = None
         state = self.app._viewer.state
         self.app.viewer.suspend_rendering()
         try:

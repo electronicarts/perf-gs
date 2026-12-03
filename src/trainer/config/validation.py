@@ -57,6 +57,14 @@ def validate_training_config(args: argparse.Namespace, *, n_cams: int, n_train: 
         raise ConfigError(
             f"--prune-blend-weight must be >= 0 (0 = off), got {blend_weight}.")
 
+    for flag, val in (
+        ("--lambda-depth", float(getattr(args, "lambda_depth", 0.0))),
+        ("--lambda-normal", float(getattr(args, "lambda_normal", 0.0))),
+        ("--lambda-curvature", float(getattr(args, "lambda_curvature", 0.0))),
+    ):
+        if val < 0.0:
+            raise ConfigError(f"{flag} must be >= 0, got {val}.")
+
     # Modulo divisors only on the structure-aware path.
     if mode == DensificationMode.STRUCTURE_AWARE:
         if args.sad_structure_every < 1:

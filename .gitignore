@@ -13,6 +13,7 @@ outputs/
 nsight/
 .recon-tools/
 .stbn/
+.zipdepth/
 *.ngfx-gputrace
 *.ply
 *.npz

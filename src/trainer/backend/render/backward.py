@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import slangpy as spy
 
 from trainer.backend.compute.algorithms import PrefixScan
@@ -22,6 +24,9 @@ from trainer.backend.memory.buffers import (
 )
 from trainer.backend.render.rasterizer import Rasterizer
 from trainer.config.config import IterationContextualVariables
+
+if TYPE_CHECKING:
+    from trainer.backend.render.geometry import GeometrySupervision
 
 _LIVE_BUCKETS = "rasterize/tile_binned/live_buckets.slang"
 _PER_SPLAT = "rasterize/tile_binned/backward_persplat.slang"
@@ -54,7 +59,8 @@ class RasterBackward(ComputePass):
                  tracking: DensificationResources,
                  sh: SphericalHarmonicsResources | None, scan: PrefixScan,
                  capacity: int, max_sort_pairs: int, per_splat: bool = True,
-                 per_bucket: bool = True, stbn_compacted: bool = False) -> None:
+                 per_bucket: bool = True, stbn_compacted: bool = False,
+                 geometry: GeometrySupervision | None = None) -> None:
         assert per_splat or not per_bucket, \
             "use_flat_bucket_backward=True requires use_persplat_backward=True"
         if rasterizer.config.mip_enabled and not per_splat:
@@ -78,6 +84,7 @@ class RasterBackward(ComputePass):
         self.per_splat = per_splat
         self.per_bucket = per_bucket
         self._stbn_compacted = stbn_compacted
+        self._geometry = geometry
         self._pixel_phase = 0   # rotates the visited pixel subset (BACKWARD_PIXEL_STRIDE > 1)
 
     def tracks_screen_gradient(self, contextual: IterationContextualVariables) -> bool:
@@ -100,9 +107,18 @@ class RasterBackward(ComputePass):
         hardness = contextual.hardness_value
         with self._marker_group("rasterize_backward"):
             if self.per_splat:
+                phase = self._pixel_phase
                 self._record_blend(stbn_kwargs, backward_stbn, tracking, hardness)
+                if self._geometry is not None:
+                    self._geometry.record_backward_blend(
+                        pixel_phase=phase,
+                        backward_stbn=backward_stbn,
+                        hardness=hardness,
+                    )
                 with self._marker_group("projection_backward"):
                     self._record_projection()
+                if self._geometry is not None:
+                    self._geometry.record_backward_mean()
             else:
                 self._record_per_pixel()
         if self._sh is not None:

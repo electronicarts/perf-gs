@@ -28,3 +28,25 @@ class LearningRateRecipe(str, Enum):
     DEFAULT = "default"
     QUALITY = "quality"
     SHORT = "short"
+
+
+class DepthPriorModel(str, Enum):
+    """Built-in monocular/external geometry prior sources (CLI ``--depth-model``)."""
+    ZIPDEPTH = "zipdepth"
+    PRECOMPUTED = "precomputed"
+
+
+class VisualizationMode(str, Enum):
+    """Viewport display channel in the interactive viewer."""
+    RGB = "rgb"
+    DEPTH = "depth"
+    NORMALS = "normals"
+
+    @property
+    def label(self) -> str:
+        return {
+            VisualizationMode.RGB: "Color (RGB)",
+            VisualizationMode.DEPTH: "Depth",
+            VisualizationMode.NORMALS: "Surface Normals",
+        }[self]
+

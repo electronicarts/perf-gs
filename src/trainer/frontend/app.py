@@ -522,6 +522,7 @@ class TrainingApplication:
                 height=scene.height,
                 model_name=geom_cfg.model,
                 model_path=geom_cfg.model_path,
+                derive_normals=geom_cfg.normal_weight > 0.0,
             )
         if self._stream_targets:
             return dict(packed_by_cam)

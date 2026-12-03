@@ -40,13 +40,15 @@ class VisualizationMode(str, Enum):
     """Viewport display channel in the interactive viewer."""
     RGB = "rgb"
     DEPTH = "depth"
-    NORMALS = "normals"
+    NORMALS_SCREEN = "normals_screen"
+    NORMALS_WORLD = "normals_world"
 
     @property
     def label(self) -> str:
         return {
             VisualizationMode.RGB: "Color (RGB)",
             VisualizationMode.DEPTH: "Depth",
-            VisualizationMode.NORMALS: "Surface Normals",
+            VisualizationMode.NORMALS_SCREEN: "Normals (Screen Space)",
+            VisualizationMode.NORMALS_WORLD: "Normals (World Space)",
         }[self]
 

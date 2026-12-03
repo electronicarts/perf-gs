@@ -93,3 +93,23 @@ def create_slang_session(device: spy.Device, defines: dict[str, str] | None) -> 
         "debug_info": own.debug_info,
         "defines": merged,
     }))
+
+
+def with_slang_define(
+    device: spy.Device,
+    session: spy.SlangSession,
+    name: str,
+    enabled: bool,
+    value: str = "1",
+) -> spy.SlangSession:
+    """Return ``session`` unchanged when ``name`` already matches ``enabled``, else a matching session."""
+    current = dict(session.desc.compiler_options.defines)
+    if enabled and current.get(name) == value:
+        return session
+    if not enabled and name not in current:
+        return session
+    if enabled:
+        current[name] = value
+    else:
+        current.pop(name, None)
+    return create_slang_session(device, current)

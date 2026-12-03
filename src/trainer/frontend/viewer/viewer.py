@@ -448,6 +448,9 @@ class Viewer:
         self._show_camera_controls = not self._hub
         self._vis_modes: tuple[VisualizationMode, ...] = tuple(VisualizationMode)
         self._vis_index = 0
+        self._depth_near = 0.2
+        self._depth_far = 20.0
+        self._depth_range_seeded = False
         self._scene_dirty = threading.Event()
         self._scene_dirty.set()
         self._last_scene_s = 0.0
@@ -455,6 +458,8 @@ class Viewer:
         self._rig = _CameraRig(fovy=fovy, render_size=(width, height),
                                camera_sets=camera_sets,
                                on_change=self.invalidate_scene)
+        if camera_sets:
+            self._seed_depth_range_from_cameras(camera_sets)
 
         import contextlib
         self.gpu_lock = gpu_lock if gpu_lock is not None else contextlib.nullcontext()
@@ -593,6 +598,7 @@ class Viewer:
             self._pipeline.set_active_sh_degree(0)
             self._pipeline.set_extinction_hardness(1.0)
             self._has_data = count > 0
+        self._seed_depth_range_from_points(means)
         self.invalidate_scene()
         return count
 
@@ -601,6 +607,7 @@ class Viewer:
             self._has_data = False
         self._rig.set_camera_sets(())
         self._training_active = False
+        self._depth_range_seeded = False
         print("[Viewer] view cleared")
 
     def start_requested(self) -> bool:
@@ -645,6 +652,8 @@ class Viewer:
 
     def attach_scene(self, camera_sets: Sequence[CameraSet], snap: bool = False) -> None:
         self._rig.set_camera_sets(camera_sets, snap=snap)
+        if not self._depth_range_seeded:
+            self._seed_depth_range_from_cameras(camera_sets)
 
     def suspend_rendering(self) -> None:
         self._suspend.set()
@@ -783,6 +792,60 @@ class Viewer:
             self._vis_index = new_index
             self.invalidate_scene()
 
+    @property
+    def depth_near(self) -> float:
+        return self._depth_near
+
+    @property
+    def depth_far(self) -> float:
+        return self._depth_far
+
+    def set_depth_near(self, value: float) -> None:
+        near = max(float(value), 1e-3)
+        if abs(near - self._depth_near) > 1e-7:
+            self._depth_near = near
+            if self._depth_far <= near * 1.01:
+                self._depth_far = near * 1.05
+            self._depth_range_seeded = True
+            self.invalidate_scene()
+
+    def set_depth_far(self, value: float) -> None:
+        far = max(float(value), self._depth_near * 1.01)
+        if abs(far - self._depth_far) > 1e-7:
+            self._depth_far = far
+            self._depth_range_seeded = True
+            self.invalidate_scene()
+
+    def set_depth_range(self, near: float, far: float) -> None:
+        self._depth_near = max(float(near), 1e-3)
+        self._depth_far = max(float(far), self._depth_near * 1.05)
+        self._depth_range_seeded = True
+        self.invalidate_scene()
+
+    def _seed_depth_range_from_points(self, means: np.ndarray) -> None:
+        if len(means) < 4:
+            return
+        sample = means[::max(1, len(means) // 8192)]
+        center = np.median(sample, axis=0)
+        radii = np.linalg.norm(sample - center, axis=1)
+        r90 = float(np.percentile(radii, 90.0))
+        if r90 > 1e-3:
+            self.set_depth_range(max(0.05 * r90, 0.02), max(3.5 * r90, 0.5))
+
+    def _seed_depth_range_from_cameras(self, camera_sets: Sequence[CameraSet]) -> None:
+        eyes: list[np.ndarray] = []
+        for cset in camera_sets:
+            for _name, cam in cset.cameras:
+                R = cam.view_matrix[:3, :3]
+                t = cam.view_matrix[:3, 3]
+                eyes.append(-(R.T @ t))
+        if len(eyes) < 2:
+            return
+        pts = np.asarray(eyes, dtype=np.float64)
+        extent = float(np.linalg.norm(pts - pts.mean(axis=0), axis=1).max()) * 1.1
+        if extent > 1e-3:
+            self.set_depth_range(max(0.08 * extent, 0.02), max(4.5 * extent, 0.5))
+
     def _active_display_texture(self) -> spy.Texture:
         if self.visualization_mode is VisualizationMode.RGB:
             return self._pipeline.buffers.raster.output_image
@@ -883,6 +946,10 @@ class Viewer:
             visualization_modes=self.visualization_labels,
             visualization_selection=lambda: self._vis_index,
             select_visualization=self.select_visualization_mode,
+            depth_near=lambda: self._depth_near,
+            set_depth_near=self.set_depth_near,
+            depth_far=lambda: self._depth_far,
+            set_depth_far=self.set_depth_far,
         ), visible=has_scene)
 
         if self._hub:
@@ -978,6 +1045,8 @@ class Viewer:
                                     self._pipeline.rasterizer,
                                     vis_mode,
                                     self._pipeline.extinction_hardness,
+                                    depth_near=self._depth_near,
+                                    depth_far=self._depth_far,
                                 )
                         self._scene_dirty.clear()
                         self._last_scene_s = now

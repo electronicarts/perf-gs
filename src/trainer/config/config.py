@@ -171,6 +171,7 @@ class ShaderSpecialization:
     splat_kernel: SplatKernel = SplatKernel.GAUSSIAN
     splat_profile_power: float = 1.0
     splat_profile_onset: float = 0.0
+    geometry_supervision: bool = False
 
 
 @dataclass(frozen=True)

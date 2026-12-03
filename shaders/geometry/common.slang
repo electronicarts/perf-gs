@@ -113,16 +113,4 @@ float3 surfaceNormalFromDepthGrad(
     return n_raw * inv_len;
 }
 
-// Full-precision fp32 depth checkpoint (T_bucket, D_acc_in_front) packed in uint2.
-uint2 packDepthCheckpoint(float T, float D_acc)
-{
-    return uint2(asuint(T), asuint(D_acc));
-}
-
-void unpackDepthCheckpoint(uint2 e, out float T, out float D_acc)
-{
-    T = asfloat(e.x);
-    D_acc = asfloat(e.y);
-}
-
 #endif // TRAINER_GEOMETRY_COMMON_SLANG

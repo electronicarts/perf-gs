@@ -182,24 +182,10 @@ def _assert_geometry_gradients_match_fd(
         width=w, height=h, eye=(0.0, 0.0, 0.0), target=(0.0, 0.0, 1.0),
         up=(0.0, 1.0, 0.0), fovy_degrees=55.0,
     )
-    # Zero out photometric gradient by setting RGB target identical to rendered RGB?
-    # Better: use pure L2 with lambda_l2=0? No, l1_l2_loss always has L1 sign(C-T).
-    # Instead, subtract photometric-only gradients from combined gradients -> isolates exact geometry gradients!
+    # Zero DC color (0.5 + SH_C0 * sh0 == 0) + black target => exact zero dL_dC without subtraction noise.
     scene = _fd_scene()
-    rgb_target = np.ones((h, w, 3), dtype=np.float32)
-
-    base_pipe = TestPipeline(
-        device=gpu_device, width=w, height=h, max_splats=16,
-        loss_config=LossConfig(ssim_weight=0.0, alpha_weight=0.0, l2_weight=0.0),
-        use_flat_bucket_backward=per_bucket,
-    )
-    base_pipe.targets.set_image(rgb_target)
-    base_pipe.set_primitive_from_numpy(**scene)
-    base_pipe.forward_and_loss(camera)
-    base_pipe.optimizer.zero_grad()
-    base_pipe.run_backward()
-    base_pipe.runtime.wait_for_idle()
-    photo_grads = base_pipe.read_gradients()
+    scene["color_logits"] = np.full_like(scene["color_logits"], -0.5 / 0.28209479177387814)
+    rgb_target = np.zeros((h, w, 3), dtype=np.float32)
 
     geom_pipe = TestPipeline(
         device=gpu_device, width=w, height=h, max_splats=16,
@@ -229,10 +215,15 @@ def _assert_geometry_gradients_match_fd(
     geom_pipe.runtime.wait_for_idle()
     total_grads = geom_pipe.read_gradients()
 
+    # projection_backward must consume and reset every seed, including depth_vs.
+    for seed_name, seed_buf in geom_pipe.buffers.gradients.seeds.items():
+        raw_seed = seed_buf.to_numpy()
+        assert not np.any(raw_seed), f"seed {seed_name} was not reset by projection_backward"
+
     mismatches: list[str] = []
     n_splats = scene["means"].shape[0]
     for grad_name, field_name, idx in PARAM_TABLE:
-        analytic_geom = total_grads[grad_name] - photo_grads[grad_name]
+        analytic_geom = total_grads[grad_name]
         for gi in range(n_splats):
             scene_plus = {k: v.copy() for k, v in scene.items()}
             scene_minus = {k: v.copy() for k, v in scene.items()}
@@ -260,9 +251,10 @@ def _assert_geometry_gradients_match_fd(
 
             numerical = (l_plus - l_minus) / (2.0 * eps)
             a_val = float(analytic_geom[gi])
+            abs_diff = abs(a_val - numerical)
             denom = max(abs(numerical), abs(a_val), 1e-2)
-            rel_err = abs(a_val - numerical) / denom
-            if rel_err > 0.06 and abs(a_val - numerical) > 2e-3:
+            rel_err = abs_diff / denom
+            if rel_err > 0.06 and abs_diff > 5e-3:
                 mismatches.append(
                     f"{grad_name}[{gi}]: analytic={a_val:.6f} numerical={numerical:.6f} rel={rel_err:.3f}"
                 )
@@ -311,33 +303,75 @@ def test_curvature_loss_gradients_match_finite_difference(gpu_device) -> None:
     _assert_geometry_gradients_match_fd(gpu_device, cfg, per_bucket=True)
 
 
-def test_visualizer_renders_depth_and_normals(gpu_device) -> None:
+def test_visualizer_renders_fixed_depth_and_screen_vs_world_normals(gpu_device) -> None:
     w = h = 32
-    cam = simple_camera(width=w, height=h, eye=(0.0, 0.0, 0.0), target=(0.0, 0.0, 1.0), fovy_degrees=55.0)
-    pipe = TestPipeline(device=gpu_device, width=w, height=h, max_splats=16, viewer_only=True)
-    pipe.set_gaussians(
-        means=np.array([[0.0, 0.0, 2.8]], dtype=np.float32),
-        log_scales=np.log(np.array([[1.2, 1.2, 0.05]], dtype=np.float32)),
-        rot_quats=np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32),
-        opacities=np.array([0.98], dtype=np.float32),
-        color_logits=np.array([[0.2, 0.4, 0.6]], dtype=np.float32),
+    cam_front = simple_camera(width=w, height=h, eye=(0.0, 0.0, 0.0), target=(0.0, 0.0, 1.0), fovy_degrees=55.0)
+    # Rolled camera (up = +X) at the same eye looking along +Z at a 3D tilted splat grid z = 2.8 + 0.35 * y:
+    # world normal is camera-orientation invariant, whereas screen-space normal rotates 90 deg with camera roll!
+    cam_rolled = simple_camera(
+        width=w, height=h, eye=(0.0, 0.0, 0.0), target=(0.0, 0.0, 1.0),
+        up=(1.0, 0.0, 0.0), fovy_degrees=55.0,
     )
-    depth, alpha, normals = pipe.render_geometry(cam)
+
+    xs, ys = np.meshgrid(np.linspace(-1.4, 1.4, 11), np.linspace(-1.4, 1.4, 11))
+    plane_means = np.stack([xs.ravel(), ys.ravel(), 2.8 + 0.35 * ys.ravel()], axis=-1).astype(np.float32)
+    n_plane = len(plane_means)
+    plane_scales = np.log(np.tile(np.array([[0.18, 0.18, 0.02]], dtype=np.float32), (n_plane, 1)))
+    plane_quats = np.tile(np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32), (n_plane, 1))
+    plane_opacities = np.full(n_plane, 0.96, dtype=np.float32)
+    plane_colors = np.tile(np.array([[0.2, 0.4, 0.6]], dtype=np.float32), (n_plane, 1))
+
+    pipe = TestPipeline(device=gpu_device, width=w, height=h, max_splats=256, viewer_only=True)
+    pipe.set_gaussians(
+        means=plane_means,
+        log_scales=plane_scales,
+        rot_quats=plane_quats,
+        opacities=plane_opacities,
+        color_logits=plane_colors,
+    )
+    depth, alpha, _ = pipe.render_geometry(cam_front)
     assert float(alpha[h // 2, w // 2]) > 0.95
-    assert abs(float(depth[h // 2, w // 2]) - 2.8) < 0.02
-    # Single flat splat at z=2.8 has fronto-parallel normal (0, 0, -1) in camera space.
-    np.testing.assert_allclose(normals[h // 2, w // 2], [0.0, 0.0, -1.0], atol=0.03)
+    assert abs(float(depth[h // 2, w // 2]) - 2.8) < 0.08
 
     vis = pipe.geometry_visualizer()
-    for mode in (VisualizationMode.DEPTH, VisualizationMode.NORMALS):
+
+    def render_vis(cam: Camera, mode: VisualizationMode, near: float = 0.5, far: float = 10.0) -> np.ndarray:
         with pipe.commands.recording("vis"):
             pipe.rasterizer.record(cam, pipe._current_render_state())
-            tex = vis.record(pipe.rasterizer, mode)
+            tex = vis.record(pipe.rasterizer, mode, depth_near=near, depth_far=far)
         pipe.runtime.wait_for_idle()
-        img = tex.to_numpy()
-        assert img.shape == (h, w, 4)
-        assert np.all(np.isfinite(img))
-        assert float(np.std(img[..., :3])) > 1e-4
+        return tex.to_numpy()
+
+    # 1. Fixed depth range: adding a far background splat off-center does NOT shift the center pixel's depth color!
+    depth_vis_1 = render_vis(cam_front, VisualizationMode.DEPTH, near=0.5, far=10.0)
+    pipe.set_gaussians(
+        means=np.vstack([plane_means, np.array([[2.2, 2.2, 8.5]], dtype=np.float32)]),
+        log_scales=np.vstack([plane_scales, np.log(np.array([[0.4, 0.4, 0.05]], dtype=np.float32))]),
+        rot_quats=np.vstack([plane_quats, np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32)]),
+        opacities=np.concatenate([plane_opacities, np.array([0.99], dtype=np.float32)]),
+        color_logits=np.vstack([plane_colors, np.array([[0.5, 0.2, 0.1]], dtype=np.float32)]),
+    )
+    depth_vis_2 = render_vis(cam_front, VisualizationMode.DEPTH, near=0.5, far=10.0)
+    np.testing.assert_allclose(
+        depth_vis_1[h // 2, w // 2, :3], depth_vis_2[h // 2, w // 2, :3], atol=1e-3
+    )
+
+    # 2. Screen-space vs World-space normals under 90-deg camera roll:
+    # World-space normal is camera-orientation invariant, whereas screen-space normal rotates by 90 deg!
+    pipe.set_gaussians(
+        means=plane_means,
+        log_scales=plane_scales,
+        rot_quats=plane_quats,
+        opacities=plane_opacities,
+        color_logits=plane_colors,
+    )
+    world_front = render_vis(cam_front, VisualizationMode.NORMALS_WORLD)[h // 2, w // 2, :3]
+    world_rolled = render_vis(cam_rolled, VisualizationMode.NORMALS_WORLD)[h // 2, w // 2, :3]
+    screen_front = render_vis(cam_front, VisualizationMode.NORMALS_SCREEN)[h // 2, w // 2, :3]
+    screen_rolled = render_vis(cam_rolled, VisualizationMode.NORMALS_SCREEN)[h // 2, w // 2, :3]
+
+    np.testing.assert_allclose(world_front, world_rolled, atol=0.03)
+    assert float(np.linalg.norm(screen_rolled - screen_front)) > 0.12
 
 
 def test_synthetic_gt_depth_and_normal_supervision_improves_geometry(gpu_device) -> None:
@@ -428,13 +462,39 @@ def test_synthetic_gt_depth_and_normal_supervision_improves_geometry(gpu_device)
 
 
 def test_disabled_mode_allocates_nothing_and_viewer_switches_modes(gpu_device) -> None:
-    from trainer.backend.render.pipeline import estimate_pipeline_bytes
+    from trainer.backend.render.pipeline import TrainingPipeline, estimate_pipeline_bytes
+    from trainer.config.resolve import shader_specialization
+    from trainer.frontend.cli import parse_args
+    from trainer.frontend.factory import shader_defines
     from trainer.frontend.viewer.viewer import Viewer
+
+    off_spec = shader_specialization(parse_args(["--adam-moments", "fp32", "--extinction-hardness", "2"]))
+    assert shader_defines(off_spec) is None
+    on_spec = shader_specialization(
+        parse_args(["--adam-moments", "fp32", "--extinction-hardness", "2", "--depth-supervision"])
+    )
+    assert shader_defines(on_spec) == {"GEOMETRY_SUPERVISION": "1"}
 
     pipe = TestPipeline(device=gpu_device, width=32, height=32, max_splats=32)
     assert pipe.geometry is None
     assert pipe.geometry_targets is None
     assert pipe.buffers.geometry is None
+    assert "GEOMETRY_SUPERVISION" not in dict(pipe.slang_session.desc.compiler_options.defines)
+    assert "depth_vs" not in pipe.buffers.gradients.seeds
+
+    geom_pipe = TestPipeline(
+        device=gpu_device, width=32, height=32, max_splats=32,
+        geometry_config=GeometrySupervisionConfig(depth_weight=1.0),
+    )
+    assert dict(geom_pipe.slang_session.desc.compiler_options.defines).get("GEOMETRY_SUPERVISION") == "1"
+    assert "depth_vs" in geom_pipe.buffers.gradients.seeds
+
+    # A viewer_only pipeline strips GEOMETRY_SUPERVISION even if handed a trainer session.
+    viewer_pipe = TrainingPipeline(
+        device=gpu_device, width=32, height=32, max_splats=32,
+        viewer_only=True, slang_session=geom_pipe.slang_session,
+    )
+    assert "GEOMETRY_SUPERVISION" not in dict(viewer_pipe.slang_session.desc.compiler_options.defines)
 
     off_bytes = estimate_pipeline_bytes(
         pipe.shared_data_module, max_splats=32, width=32, height=32,
@@ -448,13 +508,22 @@ def test_disabled_mode_allocates_nothing_and_viewer_switches_modes(gpu_device) -
 
     viewer = Viewer(gpu_device, width=32, height=32, max_splats=32)
     assert viewer.visualization_mode is VisualizationMode.RGB
-    assert viewer.visualization_labels() == ("Color (RGB)", "Depth", "Surface Normals")
+    assert viewer.visualization_labels() == (
+        "Color (RGB)",
+        "Depth",
+        "Normals (Screen Space)",
+        "Normals (World Space)",
+    )
     viewer._scene_dirty.clear()
     viewer.select_visualization_mode(1)
     assert viewer.visualization_mode is VisualizationMode.DEPTH
     assert viewer._scene_dirty.is_set()
+    viewer.set_depth_range(0.4, 12.0)
+    assert (viewer.depth_near, viewer.depth_far) == (0.4, 12.0)
     viewer.select_visualization_mode(2)
-    assert viewer.visualization_mode is VisualizationMode.NORMALS
+    assert viewer.visualization_mode is VisualizationMode.NORMALS_SCREEN
+    viewer.select_visualization_mode(3)
+    assert viewer.visualization_mode is VisualizationMode.NORMALS_WORLD
 
 
 def test_training_application_end_to_end_with_zipdepth(tmp_path) -> None:

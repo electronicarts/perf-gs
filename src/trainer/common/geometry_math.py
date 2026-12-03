@@ -6,6 +6,7 @@ depth derivatives, and camera-space normal derivation."""
 
 from __future__ import annotations
 
+import cv2
 import numpy as np
 
 OCT_INVALID_SENTINEL = 2.0
@@ -95,7 +96,7 @@ def normals_from_depth(
     ``max_tap / min_tap > max_jump_ratio`` so foreground/background steps do not invent
     spurious slanted normal bridges.
     """
-    d = np.asarray(depth, dtype=np.float32)
+    d = np.ascontiguousarray(depth, dtype=np.float32)
     h, w = d.shape
     normals = np.zeros((h, w, 3), dtype=np.float32)
     mask_in = (d > 1e-5) if valid_mask is None else (np.asarray(valid_mask, dtype=bool) & (d > 1e-5))
@@ -103,28 +104,20 @@ def normals_from_depth(
     if h <= 2 * r or w <= 2 * r:
         return normals, np.zeros((h, w), dtype=bool)
 
-    wx = np.outer(GAUSS_S5, GAUSS_D5).astype(np.float32)  # [dy, dx]
-    wy = np.outer(GAUSS_D5, GAUSS_S5).astype(np.float32)
+    k5 = np.ones((2 * r + 1, 2 * r + 1), dtype=np.uint8)
+    du_full = cv2.sepFilter2D(d, cv2.CV_32F, GAUSS_D5, GAUSS_S5, borderType=cv2.BORDER_CONSTANT)
+    dv_full = cv2.sepFilter2D(d, cv2.CV_32F, GAUSS_S5, GAUSS_D5, borderType=cv2.BORDER_CONSTANT)
+    valid_full = cv2.erode(mask_in.astype(np.uint8), k5, iterations=1, borderType=cv2.BORDER_CONSTANT).astype(bool)
 
-    du = np.zeros((h - 2 * r, w - 2 * r), dtype=np.float32)
-    dv = np.zeros((h - 2 * r, w - 2 * r), dtype=np.float32)
-    patch_valid = np.ones((h - 2 * r, w - 2 * r), dtype=bool)
-    d_min = np.full((h - 2 * r, w - 2 * r), np.inf, dtype=np.float32)
-    d_max = np.zeros((h - 2 * r, w - 2 * r), dtype=np.float32)
-
-    for dy in range(-r, r + 1):
-        ys = slice(r + dy, h - r + dy)
-        for dx in range(-r, r + 1):
-            xs = slice(r + dx, w - r + dx)
-            tap = d[ys, xs]
-            patch_valid &= mask_in[ys, xs]
-            d_min = np.minimum(d_min, tap)
-            d_max = np.maximum(d_max, tap)
-            du += wx[dy + r, dx + r] * tap
-            dv += wy[dy + r, dx + r] * tap
+    interior = (slice(r, h - r), slice(r, w - r))
+    du = du_full[interior]
+    dv = dv_full[interior]
+    patch_valid = valid_full[interior]
 
     if max_jump_ratio > 0.0:
-        patch_valid &= d_max <= max_jump_ratio * np.maximum(d_min, 1e-5)
+        d_min = cv2.erode(d, k5, iterations=1)[interior]
+        d_max = cv2.dilate(d, k5, iterations=1)[interior]
+        patch_valid = patch_valid & (d_max <= max_jump_ratio * np.maximum(d_min, 1e-5))
 
     fx, fy, cx, cy = camera_intrinsics(proj_matrix, w, h)
     ys_grid, xs_grid = np.meshgrid(
@@ -152,12 +145,11 @@ def sobel_edge_confidence(rgb_srgb: np.ndarray, *, floor: float = 0.05) -> np.nd
     Downweights monocular predictions near sharp image edges where depth bleeding occurs.
     """
     rgb = np.asarray(rgb_srgb[..., :3], dtype=np.float32)
-    luma = 0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
-    p = np.pad(luma, 1, mode="edge")
-    gx = (p[:-2, 2:] + 2.0 * p[1:-1, 2:] + p[2:, 2:]) - (p[:-2, :-2] + 2.0 * p[1:-1, :-2] + p[2:, :-2])
-    gy = (p[2:, :-2] + 2.0 * p[2:, 1:-1] + p[2:, 2:]) - (p[:-2, :-2] + 2.0 * p[:-2, 1:-1] + p[:-2, 2:])
-    mag = np.sqrt(gx * gx + gy * gy)
-    scale = float(np.percentile(mag, 99.0))
+    luma = np.ascontiguousarray(0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2])
+    gx = cv2.Sobel(luma, cv2.CV_32F, 1, 0, ksize=3, borderType=cv2.BORDER_REPLICATE)
+    gy = cv2.Sobel(luma, cv2.CV_32F, 0, 1, ksize=3, borderType=cv2.BORDER_REPLICATE)
+    mag = cv2.magnitude(gx, gy)
+    scale = float(np.percentile(mag[::4, ::4] if mag.size >= 4096 else mag, 99.0))
     if scale <= 1e-6:
         return np.ones_like(luma, dtype=np.float32)
     norm_grad = np.clip(mag / scale, 0.0, 1.0)

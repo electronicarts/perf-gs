@@ -11,7 +11,7 @@ import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from trainer.backend.render import stbn_table
 from trainer.data.colmap import ColmapDataset, _find_sparse_dir, load_colmap
@@ -479,6 +479,7 @@ class TrainingHub:
         stride = max(int(args.eval_holdout_stride), 1)
         _, train_indices = holdout_split(len(colmap_scene.images), stride, bool(args.eval_holdout))
 
+        need_normals = bool(setup.get("normal_supervision")) and float(setup.get("lambda_normal")) > 0.0
         key = (
             Path(scene_dir).resolve(),
             width,
@@ -487,6 +488,7 @@ class TrainingHub:
             stride,
             model,
             model_path,
+            need_normals,
         )
         if self._geometry_cache is not None and self._geometry_cache[0] == key:
             return self._geometry_cache[1]
@@ -503,6 +505,7 @@ class TrainingHub:
             height=height,
             model_name=model,
             model_path=model_path,
+            derive_normals=need_normals,
             progress=lambda done, total: state.set_progress(
                 f"Predicting {model} priors ({done}/{total})", done / max(total, 1)
             ),

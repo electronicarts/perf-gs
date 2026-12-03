@@ -4,8 +4,6 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 import slangpy as spy
 
 from trainer.backend.compute.algorithms import PrefixScan
@@ -16,6 +14,7 @@ from trainer.backend.compute.passes import ComputePass
 from trainer.backend.memory.buffers import (
     BackwardResources,
     DensificationResources,
+    GeometryResources,
     GradientResources,
     PrimitiveStorage,
     RasterResources,
@@ -24,9 +23,6 @@ from trainer.backend.memory.buffers import (
 )
 from trainer.backend.render.rasterizer import Rasterizer
 from trainer.config.config import IterationContextualVariables
-
-if TYPE_CHECKING:
-    from trainer.backend.render.geometry import GeometrySupervision
 
 _LIVE_BUCKETS = "rasterize/tile_binned/live_buckets.slang"
 _PER_SPLAT = "rasterize/tile_binned/backward_persplat.slang"
@@ -60,13 +56,15 @@ class RasterBackward(ComputePass):
                  sh: SphericalHarmonicsResources | None, scan: PrefixScan,
                  capacity: int, max_sort_pairs: int, per_splat: bool = True,
                  per_bucket: bool = True, stbn_compacted: bool = False,
-                 geometry: GeometrySupervision | None = None) -> None:
+                 geometry: GeometryResources | None = None) -> None:
         assert per_splat or not per_bucket, \
             "use_flat_bucket_backward=True requires use_persplat_backward=True"
         if rasterizer.config.mip_enabled and not per_splat:
             raise RuntimeError(
                 "mip_enabled requires the per-splat backward: the per-pixel "
                 "backward does not propagate opacity-compensation gradients.")
+        if geometry is not None and not per_splat:
+            raise RuntimeError("geometry_supervision requires the per-splat backward.")
         variant = (self.PER_BUCKET_KERNELS if per_bucket
                    else self.PER_SPLAT_KERNELS if per_splat else self.PER_PIXEL_KERNELS)
         super().__init__(commands, kernels, extra_kernels=(variant,))
@@ -107,18 +105,9 @@ class RasterBackward(ComputePass):
         hardness = contextual.hardness_value
         with self._marker_group("rasterize_backward"):
             if self.per_splat:
-                phase = self._pixel_phase
                 self._record_blend(stbn_kwargs, backward_stbn, tracking, hardness)
-                if self._geometry is not None:
-                    self._geometry.record_backward_blend(
-                        pixel_phase=phase,
-                        backward_stbn=backward_stbn,
-                        hardness=hardness,
-                    )
                 with self._marker_group("projection_backward"):
                     self._record_projection()
-                if self._geometry is not None:
-                    self._geometry.record_backward_mean()
             else:
                 self._record_per_pixel()
         if self._sh is not None:
@@ -127,7 +116,7 @@ class RasterBackward(ComputePass):
 
     def _blend_kwargs(self) -> dict:
         r, grads = self._raster, self._gradients.params
-        return dict(
+        kwargs = dict(
             blend_data=r.blend_data.storage,
             tile_start=r.tile_start.storage,
             tile_end=r.tile_end.storage,
@@ -146,6 +135,14 @@ class RasterBackward(ComputePass):
             grad_2d_x_iter=self._gradients.screen_x.storage,
             grad_2d_y_iter=self._gradients.screen_y.storage,
         )
+        if self._geometry is not None:
+            kwargs.update(
+                projected_2d=r.projected_2d.storage,
+                depth_checkpoints=self._geometry.depth_checkpoints.storage,
+                rendered_depth=self._geometry.rendered_depth,
+                depth_gradient=self._geometry.depth_gradient,
+            )
+        return kwargs
 
     def _record_blend(self, stbn_kwargs: dict, backward_stbn: dict, tracking: dict,
                       hardness: float) -> None:

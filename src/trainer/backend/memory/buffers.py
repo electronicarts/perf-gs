@@ -198,8 +198,7 @@ class GeometryResources:
     target_geometry: spy.Texture      # rgba32_float: (D_pred, conf_d, oct_n.x, oct_n.y)
     geom_adjoint: spy.Texture         # rgba32_float: derivative adjoints
     depth_gradient: spy.Texture       # rgba32_float: (dL/dD_acc, dL/dA, dL/dD, 0)
-    depth_checkpoints: spy.NDBuffer   # uint2 [max_buckets * TILE_AREA], fp32 (T, D_acc)
-    grad_depth_vs: spy.NDBuffer       # fixed_t [max_splats], direct view-z seed
+    depth_checkpoints: spy.NDBuffer   # float [max_buckets * TILE_AREA], fp32 D_acc
 
 
 
@@ -497,8 +496,10 @@ def allocate(
     )
     grad_params = {name: allocator.fixed_buffer(f"grad_buffers[{name}]", max_splats)
                    for name in GRAD_SCALAR_COMPONENTS}
+    seed_components = ((*GRAD_2D_SEED_COMPONENTS, "depth_vs")
+                       if geometry_supervision else GRAD_2D_SEED_COMPONENTS)
     grad_seeds = {name: allocator.fixed_buffer(f"grad_2d_seed_buffers[{name}]", max_splats)
-                  for name in GRAD_2D_SEED_COMPONENTS}
+                  for name in seed_components}
     adam_state = allocator.typed_buffer("adam.state", types.adam, max_splats)
 
     grad_mean_2d_mag = allocator.fixed_buffer("densification.grad_mean_2d_mag", max_splats)
@@ -569,17 +570,13 @@ def allocate(
 
     geometry = None
     if geometry_supervision:
-        grad_depth_vs = allocator.fixed_buffer("geometry.grad_depth_vs", max_splats)
-        fixed_bytes = 8 if fixed_dtype == "int64_t" else 4
-        grad_depth_vs.copy_from_numpy(np.zeros(max_splats, dtype=f"int{fixed_bytes * 8}"))
         geometry = GeometryResources(
             rendered_depth=allocator.tex(spy.Format.rgba32_float, "geometry.rendered_depth"),
             target_geometry=allocator.tex(spy.Format.rgba32_float, "geometry.target_geometry"),
             geom_adjoint=allocator.tex(spy.Format.rgba32_float, "geometry.geom_adjoint"),
             depth_gradient=allocator.tex(spy.Format.rgba32_float, "geometry.depth_gradient"),
             depth_checkpoints=allocator.typed_buffer(
-                "geometry.depth_checkpoints", "uint2", max_buckets * TILE_AREA),
-            grad_depth_vs=grad_depth_vs,
+                "geometry.depth_checkpoints", "float", max_buckets * TILE_AREA),
         )
 
     max_clusters = ceil_div(max_splats, CLUSTER_SIZE)

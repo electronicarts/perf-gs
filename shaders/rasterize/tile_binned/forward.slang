@@ -9,6 +9,18 @@
 #include "../../primitives/gaussian/eval.slang"
 #include "../../primitives/gaussian/blend.slang"
 #include "blend_forward.slang"
+#if GEOMETRY_SUPERVISION
+#include "../../geometry/common.slang"
+
+struct GaussianDepthSink : IDepthBlendSink
+{
+    StructuredBuffer<Projected2DGaussian> projected_2d;
+    RWStructuredBuffer<float> depth_checkpoints;
+
+    float depthAt(uint primitive_id) { return projected_2d[primitive_id].depth_vs; }
+    void writeCheckpoint(uint cp_index, float D_acc) { depth_checkpoints[cp_index] = D_acc; }
+}
+#endif
 #include "common/execution.slang"
 
 static const uint PIXELS_PER_THREAD = 2u;
@@ -31,6 +43,11 @@ void forwardRasterize(
     RWStructuredBuffer<uint2> raster_checkpoints,
     RWTexture2D<float4> output_image,
     RWTexture2D<uint> gaussian_count_per_pixel,
+#if GEOMETRY_SUPERVISION
+    StructuredBuffer<Projected2DGaussian> projected_2d,
+    RWStructuredBuffer<float> depth_checkpoints,
+    RWTexture2D<float4> rendered_depth,
+#endif
     uniform float extinction_hardness)
 {
     uint2 frame_dim_px = uint2(camera[0].image_size);
@@ -65,18 +82,34 @@ void forwardRasterize(
     float3 C[PIXELS_PER_THREAD];
     float T[PIXELS_PER_THREAD];
     uint processed[PIXELS_PER_THREAD];
+#if GEOMETRY_SUPERVISION
+    GaussianDepthSink depth_sink;
+    depth_sink.projected_2d = projected_2d;
+    depth_sink.depth_checkpoints = depth_checkpoints;
+    float D_acc[PIXELS_PER_THREAD];
+    blendForwardWithDepth<GaussianSource, GaussianDepthSink, PIXELS_PER_THREAD, 1>(
+        src, depth_sink, t_start, tile_count, pixel_center, valid_pixel,
+        pixel_in_tile, tile_bucket_base, sorted_gaussian_ids,
+        raster_checkpoints, extinction_hardness, C, D_acc, T, processed);
+#else
     blendForward<GaussianSource, PIXELS_PER_THREAD>(
         src, t_start, tile_count, pixel_center, valid_pixel,
         pixel_in_tile, tile_bucket_base, sorted_gaussian_ids,
         raster_checkpoints, extinction_hardness, C, T, processed);
+#endif
 
     [unroll]
     for (uint j = 0u; j < PIXELS_PER_THREAD; ++j)
     {
         if (!valid_pixel[j])
             continue;
+        float A = 1.0 - T[j];
         // The backward recovers final transmittance as T = 1 - output_image.a.
-        output_image[pixel[j]] = float4(C[j] * camera[0].lensGain(pixel[j]), 1.0 - T[j]);
+        output_image[pixel[j]] = float4(C[j] * camera[0].lensGain(pixel[j]), A);
         gaussian_count_per_pixel[pixel[j]] = processed[j];
+#if GEOMETRY_SUPERVISION
+        float D_exp = (A > DEPTH_MIN_ALPHA) ? (D_acc[j] / A) : 0.0;
+        rendered_depth[pixel[j]] = float4(D_exp, A, D_acc[j], 0.0);
+#endif
     }
 }

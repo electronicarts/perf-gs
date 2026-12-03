@@ -204,7 +204,7 @@ void geometryLossGrad(
         return;
     }
 
-    float dL_dD = depth_gradient[q].z;
+    float dL_dD = (lambda_normal > 0.0 || lambda_curvature > 0.0) ? depth_gradient[q].z : 0.0;
 
     // 1. Direct confidence-weighted L1 depth gradient (DRGSplat Sec. 3.1, Eq. 5).
     if (lambda_depth > 0.0 && A >= GEOM_VALID_ALPHA)

@@ -90,7 +90,7 @@ class Actions:
 
 @dataclass(frozen=True)
 class CameraControls:
-    """Viewport visualization mode, camera readouts, and the camera-set / snap selectors."""
+    """Viewport visualization mode, depth range, camera readouts, and camera selectors."""
 
     sets: Callable[[], Sequence[str]]
     set_selection: Callable[[], int]
@@ -106,6 +106,10 @@ class CameraControls:
     )
     visualization_selection: Callable[[], int] = lambda: 0
     select_visualization: Callable[[int], None] = lambda _i: None
+    depth_near: Callable[[], float] = lambda: 0.2
+    set_depth_near: Callable[[float], None] = lambda _v: None
+    depth_far: Callable[[], float] = lambda: 20.0
+    set_depth_far: Callable[[float], None] = lambda _v: None
 
 
 def header(panel: Panel, view: View) -> None:
@@ -478,11 +482,22 @@ def _loss_trend(history: Sequence[tuple[int, float]]) -> str:
 
 
 def viewer_section(panel: Panel, controls: CameraControls, *, visible=lambda: True) -> None:
-    """Viewport visualization mode and camera controls."""
+    """Viewport visualization mode, fixed depth range, and camera controls."""
+    depth_index = tuple(VisualizationMode).index(VisualizationMode.DEPTH)
+
+    def showing_depth() -> bool:
+        return controls.visualization_selection() == depth_index
+
     with panel.section("VIEWER", label=titled(
             "VIEWER", lambda: controls.label().split("/")[-1].strip()), visible=visible):
         panel.combo("  visualization mode", controls.visualization_modes,
                     controls.visualization_selection, controls.select_visualization)
+        panel.drag_float("  depth near", controls.depth_near, controls.set_depth_near,
+                         minimum=0.001, maximum=10_000.0, speed=0.05, fmt="%.3f",
+                         visible=showing_depth)
+        panel.drag_float("  depth far", controls.depth_far, controls.set_depth_far,
+                         minimum=0.01, maximum=100_000.0, speed=0.25, fmt="%.2f",
+                         visible=showing_depth)
         panel.combo("  cameras", controls.sets, controls.set_selection, controls.select_set,
                     visible=lambda: len(controls.sets()) > 1)
         panel.combo("  view", controls.names, controls.selection, controls.select)

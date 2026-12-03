@@ -613,14 +613,34 @@ def test_the_viewer_section_switches_between_eval_and_train_cameras() -> None:
 
 def test_the_viewer_section_exposes_visualization_mode_dropdown() -> None:
     panel, recorder = RecordingPanel(), Recorder()
-    viewer_section(panel, _camera_controls(select_visualization=recorder.action("select_vis")))
+    selected = [0]
+    viewer_section(
+        panel,
+        _camera_controls(
+            visualization_selection=lambda: selected[0],
+            select_visualization=lambda idx: (selected.__setitem__(0, idx), recorder.action("select_vis")(idx)),
+            set_depth_near=recorder.action("set_near"),
+            set_depth_far=recorder.action("set_far"),
+        ),
+    )
     vis_combo = panel.only("combo", caption="  visualization mode")
     assert vis_combo.shown
     items = vis_combo.info["items"]
     labels = list(items() if callable(items) else items)
-    assert labels == ["Color (RGB)", "Depth", "Surface Normals"]
-    vis_combo.change(1)
-    assert recorder.names == ["select_vis"]
+    assert labels == [
+        "Color (RGB)",
+        "Depth",
+        "Normals (Screen Space)",
+        "Normals (World Space)",
+    ]
+    near_drag, far_drag = panel.of("drag_float")
+    assert not near_drag.shown and not far_drag.shown
+
+    vis_combo.change(1)  # Depth mode reveals near/far controls
+    assert near_drag.shown and far_drag.shown
+    near_drag.change(0.5)
+    far_drag.change(25.0)
+    assert recorder.names == ["select_vis", "set_near", "set_far"]
 
 
 def test_geometry_supervision_controls_are_editable_in_configuration() -> None:

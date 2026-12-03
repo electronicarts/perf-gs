@@ -142,19 +142,18 @@ def test_backend_compute_passes_share_base_and_densifier_hierarchy() -> None:
     from trainer.backend.optimize.adam import AdamOptimizer
     from trainer.backend.optimize.regularization import Regularizer
     from trainer.backend.render.backward import RasterBackward
-    from trainer.backend.render.geometry import GeometrySupervision, GeometryVisualizer
+    from trainer.backend.render.geometry import GeometryLoss, GeometryVisualizer
     from trainer.backend.render.losses import ImageLoss
     from trainer.backend.render.mip_filter import MipFilter
     from trainer.backend.render.rasterizer import Rasterizer
 
     recordable = (
-        Rasterizer, ImageLoss, RasterBackward, MipFilter, GeometryVisualizer,
+        Rasterizer, ImageLoss, GeometryLoss, RasterBackward, MipFilter, GeometryVisualizer,
         Regularizer, AdamOptimizer,
         MortonReorder, SimpleDensifier, StructureDensifier, StructureTensor, RemovalPruner,
     )
     multi_op = (
-        PrefixScan, RadixSort, ArenaCommitter, DensifyStatistics,
-        OpacityReset, GeometrySupervision,
+        PrefixScan, RadixSort, ArenaCommitter, DensifyStatistics, OpacityReset,
     )
 
     for cls in (*recordable, *multi_op):

@@ -55,6 +55,18 @@ float3 bucketPrefixSum(float3 x)
     }
     return prefix;
 }
+
+float bucketPrefixScalar(float x)
+{
+    float prefix = WavePrefixSum(x);
+    if (WaveGetLaneCount() > RASTER_BUCKET_SIZE)
+    {
+        bool upper = WaveGetLaneIndex() >= RASTER_BUCKET_SIZE;
+        float upper_prefix = WavePrefixSum(upper ? x : 0.0);
+        return upper ? upper_prefix : prefix;
+    }
+    return prefix;
+}
 #endif
 
 // Exclusive bucket scan of the affine maps T -> T * T_step, S -> S + dLdC_weight * T, where
@@ -137,6 +149,11 @@ static const uint STAGED_PIXELS = TILE_AREA / BACKWARD_PIXEL_STRIDE;
 #endif
 
 groupshared uint2  gs_checkpoints[NUM_WARPS][STAGED_PIXELS]; // (T,RGB) as fp16
+#if GEOMETRY_SUPERVISION
+groupshared float  gs_dLdD[TILE_AREA];   // dL/dD_acc (dL_geom/dA rides in gs_dLdC.a)
+groupshared float  gs_Dtotal[TILE_AREA]; // final accumulated depth D_acc
+groupshared float  gs_depth_checkpoints[NUM_WARPS][STAGED_PIXELS]; // fp32 D_acc at bucket start
+#endif
 
 // Pixels the per-bucket backward advances together (independent scans that overlap their latency).
 static const int PIXELS_PER_STEP = 2;
@@ -158,6 +175,13 @@ void backwardRasterizePerSplat(
     RWTexture2D<float4> output_image,
     RWTexture2D<uint> gaussian_count_per_pixel,
     RWTexture2D<float4> dL_dC_texture,
+#if GEOMETRY_SUPERVISION
+    StructuredBuffer<Projected2DGaussian> projected_2d,
+    StructuredBuffer<float> depth_checkpoints,
+    RWTexture2D<float4> rendered_depth,
+    RWTexture2D<float4> depth_gradient,
+    RWStructuredBuffer<fixed_t> grad_depth_vs,
+#endif
     // Tile-summed BlendData seeds for projection_backward.slang; the color grads below are final.
     RWStructuredBuffer<fixed_t> grad_mean2d_x,
     RWStructuredBuffer<fixed_t> grad_mean2d_y,
@@ -231,7 +255,14 @@ void backwardRasterizePerSplat(
     if (my_pixel_valid)
     {
         float gain = camera[0].lensGain(my_pixel);
-        gs_dLdC[tid]      = dL_dC_texture[my_pixel] * float4(gain.xxx, 1.0);
+        float4 dLdC_px    = dL_dC_texture[my_pixel] * float4(gain.xxx, 1.0);
+#if GEOMETRY_SUPERVISION
+        float2 dg         = depth_gradient[my_pixel].xy;
+        dLdC_px.a        += dg.y;
+        gs_dLdD[tid]      = dg.x;
+        gs_Dtotal[tid]    = rendered_depth[my_pixel].z;
+#endif
+        gs_dLdC[tid]      = dLdC_px;
         // T_final = 1 - alpha (forward wrote output_image.a = 1-T).
         float4 out_px     = output_image[my_pixel];
         gs_Tfinal[tid]    = 1.0 - out_px.a;
@@ -241,6 +272,10 @@ void backwardRasterizePerSplat(
     else
     {
         gs_dLdC[tid]      = float4(0.0);
+#if GEOMETRY_SUPERVISION
+        gs_dLdD[tid]      = 0.0;
+        gs_Dtotal[tid]    = 0.0;
+#endif
         gs_Tfinal[tid]    = 1.0;
         gs_Ctotal[tid]    = float3(0.0);
         gs_processed[tid] = 0u;   // no splat contributes to an OOB pixel
@@ -277,10 +312,17 @@ void backwardRasterizePerSplat(
         // Masked lanes hold junk but never write; they are scan identities via alpha = 0.
         uint g_idx = 0u;
         BlendData blend_only_data;
+#if GEOMETRY_SUPERVISION
+        float d_i = 0.0;
+        float acc_depth = 0.0;
+#endif
         if (splat_valid)
         {
             g_idx = sorted_gaussian_ids[t_start + local_splat];
             blend_only_data = blend_data[g_idx];
+#if GEOMETRY_SUPERVISION
+            d_i = projected_2d[g_idx].depth_vs;
+#endif
         }
 
         float2 acc_mean2d = float2(0.0);
@@ -309,13 +351,24 @@ void backwardRasterizePerSplat(
 #if STBN_ENABLED
             // Slot k holds the k-th sampled pixel's checkpoint, indexed by visit slot below.
             for (uint k = lane; k < visit_count; k += RASTER_BUCKET_SIZE)
-                gs_checkpoints[warp_idx][k] =
-                    raster_checkpoints[cp_base + gs_stbn_visit[0][k]];
+            {
+                uint cp_idx = cp_base + gs_stbn_visit[0][k];
+                gs_checkpoints[warp_idx][k] = raster_checkpoints[cp_idx];
+#if GEOMETRY_SUPERVISION
+                gs_depth_checkpoints[warp_idx][k] = depth_checkpoints[cp_idx];
+#endif
+            }
 #else
             uint phase = pixel_phase % BACKWARD_PIXEL_STRIDE;  // 0 at STRIDE=1
             // Slot k holds pixel p = phase + k * STRIDE, exactly the pixels the loop visits.
             for (uint k = lane; k < STAGED_PIXELS; k += RASTER_BUCKET_SIZE)
-                gs_checkpoints[warp_idx][k] = raster_checkpoints[cp_base + phase + k * BACKWARD_PIXEL_STRIDE];
+            {
+                uint cp_idx = cp_base + phase + k * BACKWARD_PIXEL_STRIDE;
+                gs_checkpoints[warp_idx][k] = raster_checkpoints[cp_idx];
+#if GEOMETRY_SUPERVISION
+                gs_depth_checkpoints[warp_idx][k] = depth_checkpoints[cp_idx];
+#endif
+            }
 #endif
         }
         GroupMemoryBarrierWithGroupSync();
@@ -378,18 +431,25 @@ void backwardRasterizePerSplat(
             float T_step = comp.transmittance(alpha);
 
             float3 dL_dC = gs_dLdC[p].rgb;
+            float dLdC_c = dot(dL_dC, c_i);
+#if GEOMETRY_SUPERVISION
+            float g_D = gs_dLdD[p];
+            dLdC_c += g_D * d_i;
+#endif
 
 #if BACKWARD_BLEND_SCAN_MODE == 0
-            // dL_dC is warp-uniform, so dot(dL_dC, .) commutes through the prefix sum: a scalar scan suffices.
-            float dLdC_weight = dot(dL_dC, c_i) * comp.weight(alpha);   // 0 when masked
+            // dL_dC (and g_D) are warp-uniform, so dot(dL_dC, .) + g_D * d commutes through the prefix sum.
+            float dLdC_weight = dLdC_c * comp.weight(alpha);   // 0 when masked
             float T_prefix, dLdC_C_in_front_prefix;
             blendPrefixExclusive(T_step, dLdC_weight, lane, T_prefix, dLdC_C_in_front_prefix);
             float T_i     = T_checkpoint * T_prefix;                   // pre-splat transmittance
             float alpha_T = comp.weight(alpha) * T_i;          // this splat's blend weight
-            // dot(dL_dC, c_i * alpha * T_i): this splat's share of dot(dL_dC, C_in_front_incl).
             float dLdC_contrib = dLdC_weight * T_i;
-            // dot(dL_dC, C_in_front_excl(i)) = dot(dL_dC, C_checkpoint) + prefixsum.
-            float dLdC_C_in_front = dot(dL_dC, C_checkpoint) + T_checkpoint * dLdC_C_in_front_prefix;   // exclusive
+            float cp_dot = dot(dL_dC, C_checkpoint);
+#if GEOMETRY_SUPERVISION
+            cp_dot += g_D * gs_depth_checkpoints[warp_idx][checkpoint_slot];
+#endif
+            float dLdC_C_in_front = cp_dot + T_checkpoint * dLdC_C_in_front_prefix;   // exclusive
 #else
             float T_prefix = bucketPrefixProduct(T_step);
             float T_i     = T_checkpoint * T_prefix;
@@ -397,6 +457,10 @@ void backwardRasterizePerSplat(
             float3 contrib = c_i * alpha_T;                    // 0 when masked
             // C_in_front(i) = C_checkpoint + sum of contrib for lower lanes.
             float3 C_in_front = C_checkpoint + bucketPrefixSum(contrib);
+#if GEOMETRY_SUPERVISION
+            float D_contrib = d_i * alpha_T;
+            float D_in_front = gs_depth_checkpoints[warp_idx][checkpoint_slot] + bucketPrefixScalar(D_contrib);
+#endif
 #endif
 
             if (contributes)
@@ -409,20 +473,30 @@ void backwardRasterizePerSplat(
 
                 // shDC is affine, so the color seed is summed here and scaled by SH_C0 after the loop.
                 acc_color += dL_dC * alpha_T;
+#if GEOMETRY_SUPERVISION
+                acc_depth += g_D * alpha_T;
+#endif
                 acc_weight += alpha_T;
 
 #if BACKWARD_BLEND_SCAN_MODE == 0
-                // dot(dL_dC, C_behind) with C_behind = C_total - C_in_front(i) - c_i * alpha_i * T_i.
-                float dLdC_Cbehind = dot(dL_dC, C_total) - dLdC_C_in_front - dLdC_contrib;
+                float total_dot = dot(dL_dC, C_total);
+#if GEOMETRY_SUPERVISION
+                total_dot += g_D * gs_Dtotal[p];
+#endif
+                float dLdC_Cbehind = total_dot - dLdC_C_in_front - dLdC_contrib;
                 // The compositor owns the alpha-over vs hardened-extinction math.
-                float dL_dalpha = comp.coverageGrad(alpha, dot(dL_dC, c_i), T_i,
+                float dL_dalpha = comp.coverageGrad(alpha, dLdC_c, T_i,
                                                     dLdC_Cbehind, dL_dA, T_final);
 #else
                 // C_behind(i) = sum_{j>i, j<processed} c_j * alpha_j * T_j.
                 float3 C_behind = C_total - C_in_front - contrib;
+                float behind_dot = dot(dL_dC, C_behind);
+#if GEOMETRY_SUPERVISION
+                behind_dot += g_D * (gs_Dtotal[p] - D_in_front - D_contrib);
+#endif
                 // Same Compositor as the fused path, so both scan modes honor extinction_hardness.
-                float dL_dalpha = comp.coverageGrad(alpha, dot(dL_dC, c_i), T_i,
-                                                    dot(dL_dC, C_behind), dL_dA, T_final);
+                float dL_dalpha = comp.coverageGrad(alpha, dLdC_c, T_i,
+                                                    behind_dot, dL_dA, T_final);
 #endif
                 float dL_d_alpha_raw = dL_dalpha * alpha_grad_scale;
 
@@ -457,6 +531,9 @@ void backwardRasterizePerSplat(
                 acc_amplitude *= s;
                 acc_opacity *= s;
                 acc_color  *= s;
+#if GEOMETRY_SUPERVISION
+                acc_depth  *= s;
+#endif
                 acc_absx *= s;
                 acc_absy *= s;
                 acc_weight *= s;
@@ -475,6 +552,9 @@ void backwardRasterizePerSplat(
             InterlockedAdd(grad_conic_b[g_idx], toFixed(acc_conic.y));
             InterlockedAdd(grad_conic_c[g_idx], toFixed(acc_conic.z));
             InterlockedAdd(grad_amplitude[g_idx], toFixed(acc_amplitude));
+#if GEOMETRY_SUPERVISION
+            InterlockedAdd(grad_depth_vs[g_idx], toFixed(acc_depth));
+#endif
 #if SPLAT_KERNEL == 3
             InterlockedAdd(grad_opacity[g_idx], toFixed(acc_opacity));
 #endif
@@ -511,6 +591,13 @@ void backwardRasterizePerBucket(
     RWTexture2D<float4> output_image,
     RWTexture2D<uint> gaussian_count_per_pixel,
     RWTexture2D<float4> dL_dC_texture,
+#if GEOMETRY_SUPERVISION
+    StructuredBuffer<Projected2DGaussian> projected_2d,
+    StructuredBuffer<float> depth_checkpoints,
+    RWTexture2D<float4> rendered_depth,
+    RWTexture2D<float4> depth_gradient,
+    RWStructuredBuffer<fixed_t> grad_depth_vs,
+#endif
     RWStructuredBuffer<fixed_t> grad_mean2d_x,
     RWStructuredBuffer<fixed_t> grad_mean2d_y,
     RWStructuredBuffer<fixed_t> grad_conic_a,
@@ -589,6 +676,9 @@ void backwardRasterizePerBucket(
             uint p = stbnPixelAtSlot(stbn_table, stbn_base, k);
             gs_stbn_visit[warp_idx][k] = p;
             gs_checkpoints[warp_idx][k] = raster_checkpoints[cp_base + p];
+#if GEOMETRY_SUPERVISION
+            gs_depth_checkpoints[warp_idx][k] = depth_checkpoints[cp_base + p];
+#endif
         }
     }
 #else
@@ -597,7 +687,13 @@ void backwardRasterizePerBucket(
     {
         uint cp_base = checkpointIndex(cp_bucket, 0u);
         for (uint k = lane; k < STAGED_PIXELS; k += RASTER_BUCKET_SIZE)
-            gs_checkpoints[warp_idx][k] = raster_checkpoints[cp_base + phase + k * BACKWARD_PIXEL_STRIDE];
+        {
+            uint cp_idx = cp_base + phase + k * BACKWARD_PIXEL_STRIDE;
+            gs_checkpoints[warp_idx][k] = raster_checkpoints[cp_idx];
+#if GEOMETRY_SUPERVISION
+            gs_depth_checkpoints[warp_idx][k] = depth_checkpoints[cp_idx];
+#endif
+        }
     }
 #endif
     // RAW: the pixel loop reads checkpoints staged by other lanes; every warp must arrive first.
@@ -608,10 +704,17 @@ void backwardRasterizePerBucket(
     bool splat_valid = (local_splat < tile_count);
     uint g_idx = 0u;
     BlendData blend_only_data;
+#if GEOMETRY_SUPERVISION
+    float d_i = 0.0;
+    float acc_depth = 0.0;
+#endif
     if (splat_valid)
     {
         g_idx = sorted_gaussian_ids[t_start + local_splat];
         blend_only_data = blend_data[g_idx];
+#if GEOMETRY_SUPERVISION
+        d_i = projected_2d[g_idx].depth_vs;
+#endif
     }
 
     float2 acc_mean2d = float2(0.0);
@@ -683,6 +786,11 @@ void backwardRasterizePerBucket(
         float dLdC_C_checkpoint[PIXELS_PER_STEP];
         float4 dLdC4[PIXELS_PER_STEP];
         float4 C_total[PIXELS_PER_STEP];
+#if GEOMETRY_SUPERVISION
+        float g_D[PIXELS_PER_STEP];
+        float D_total[PIXELS_PER_STEP];
+        float D_checkpoint[PIXELS_PER_STEP];
+#endif
         PixelStepVector T_step;
         PixelStepVector dLdC_weight;
         [unroll]
@@ -701,6 +809,15 @@ void backwardRasterizePerBucket(
             C_total[j].rgb /= gain;  // Checkpoints and splat colors are in scene space.
             dLdC_c[j] = dot(dLdC4[j].rgb, c_i);
             dLdC_C_checkpoint[j] = dot(dLdC4[j].rgb, C_checkpoint[j]);
+#if GEOMETRY_SUPERVISION
+            float2 dg = depth_gradient[pixel[j]].xy;
+            g_D[j] = dg.x;
+            D_total[j] = rendered_depth[pixel[j]].z;
+            D_checkpoint[j] = gs_depth_checkpoints[warp_idx][slot[j]];
+            dLdC4[j].a += dg.y;
+            dLdC_c[j] += dg.x * d_i;
+            dLdC_C_checkpoint[j] += dg.x * D_checkpoint[j];
+#endif
 
             alpha[j] = 0.0;
             alpha_unclamped[j] = false;
@@ -740,6 +857,10 @@ void backwardRasterizePerBucket(
 #else
             float3 contrib = c_i * alpha_T;
             float3 C_in_front = C_checkpoint[j] + bucketPrefixSum(contrib);
+#if GEOMETRY_SUPERVISION
+            float D_contrib = d_i * alpha_T;
+            float D_in_front = D_checkpoint[j] + bucketPrefixScalar(D_contrib);
+#endif
 #endif
 
             if (contributes[j])
@@ -747,17 +868,28 @@ void backwardRasterizePerBucket(
                 float  T_final = 1.0 - C_total[j].a;
 
                 acc_color += dLdC4[j].rgb * alpha_T;
+#if GEOMETRY_SUPERVISION
+                acc_depth += g_D[j] * alpha_T;
+#endif
                 acc_weight += alpha_T;
 
 #if BACKWARD_BLEND_SCAN_MODE == 0
-                float dLdC_Cbehind = dot(dLdC4[j].rgb, C_total[j].rgb) - dLdC_C_in_front - dLdC_contrib;
+                float total_dot = dot(dLdC4[j].rgb, C_total[j].rgb);
+#if GEOMETRY_SUPERVISION
+                total_dot += g_D[j] * D_total[j];
+#endif
+                float dLdC_Cbehind = total_dot - dLdC_C_in_front - dLdC_contrib;
                 float dL_dalpha = comp.coverageGrad(alpha[j], dLdC_c[j], T_i, dLdC_Cbehind, dLdC4[j].a,
                                                     T_final);
 #else
                 // C_total = C_in_front + contrib + C_behind.
                 float3 C_behind = C_total[j].rgb - C_in_front - contrib;
+                float behind_dot = dot(dLdC4[j].rgb, C_behind);
+#if GEOMETRY_SUPERVISION
+                behind_dot += g_D[j] * (D_total[j] - D_in_front - D_contrib);
+#endif
                 float dL_dalpha = comp.coverageGrad(alpha[j], dLdC_c[j], T_i,
-                                                    dot(dLdC4[j].rgb, C_behind), dLdC4[j].a, T_final);
+                                                    behind_dot, dLdC4[j].a, T_final);
 #endif
                 var dp_prim = diffPair(prim);
                 bwd_diff(primitiveCoverage<GaussianPrimitive>)(
@@ -790,6 +922,9 @@ void backwardRasterizePerBucket(
             acc_amplitude *= s;
             acc_opacity *= s;
             acc_color  *= s;
+#if GEOMETRY_SUPERVISION
+            acc_depth  *= s;
+#endif
             acc_absx *= s;
             acc_absy *= s;
             acc_weight *= s;
@@ -805,6 +940,9 @@ void backwardRasterizePerBucket(
         InterlockedAdd(grad_conic_b[g_idx], toFixed(acc_conic.y));
         InterlockedAdd(grad_conic_c[g_idx], toFixed(acc_conic.z));
         InterlockedAdd(grad_amplitude[g_idx], toFixed(acc_amplitude));
+#if GEOMETRY_SUPERVISION
+        InterlockedAdd(grad_depth_vs[g_idx], toFixed(acc_depth));
+#endif
 #if SPLAT_KERNEL == 3
         InterlockedAdd(grad_opacity[g_idx], toFixed(acc_opacity));
 #endif

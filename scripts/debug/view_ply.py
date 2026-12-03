@@ -46,6 +46,7 @@ def main() -> None:
                     max_splats=max(args.max_splats, n), hot_reload=True,
                     sh_degree=sh_degree, mip_enabled=pipeline.raster_config.mip_enabled,
                     mip_kernel_size=pipeline.raster_config.kernel_size)
+    viewer._seed_depth_range_from_points(data["means"])
     viewer.update_gaussians(pipeline)
     # Static view: suppress the panel's "press Start Training" hint.
     viewer.set_training_active(True)

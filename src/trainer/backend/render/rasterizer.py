@@ -13,6 +13,7 @@ from trainer.backend.compute.gpu import CommandRecorder
 from trainer.backend.compute.kernels import KernelLibrary
 from trainer.backend.compute.passes import ComputePass
 from trainer.backend.memory.buffers import (
+    GeometryResources,
     PrimitiveStorage,
     RasterResources,
     SphericalHarmonicsResources,
@@ -54,7 +55,7 @@ class Rasterizer(ComputePass):
                  raster: RasterResources, sh: SphericalHarmonicsResources | None,
                  scan: PrefixScan, sort: RadixSort, config: RasterConfig,
                  width: int, height: int, num_tiles_x: int, num_tiles_y: int,
-                 capacity: int) -> None:
+                 capacity: int, geometry: GeometryResources | None = None) -> None:
         extra = []
         if sh is not None:
             extra.append(self.SH_KERNELS)
@@ -64,6 +65,7 @@ class Rasterizer(ComputePass):
         self._primitive = primitive
         self.raster = raster
         self._sh = sh
+        self._geometry = geometry
         self._scan = scan
         self._sort = sort
         self._depth_sort = RadixSort(commands, kernels, raster.depth_sort)
@@ -104,11 +106,14 @@ class Rasterizer(ComputePass):
         num_tiles, capacity = self.num_tiles, self._capacity
 
         with self._marker_group("clear"):
+            clear_extra = ({"rendered_depth": self._geometry.rendered_depth}
+                           if self._geometry is not None else {})
             self._dispatch(k.clear_textures, "clear_textures",
                 thread_count=[self.width, self.height, 1],
                 output_image=r.output_image,
                 gaussian_count_per_pixel=r.gaussian_count_per_pixel,
-                frame_dim=spy.uint2(self.width, self.height))
+                frame_dim=spy.uint2(self.width, self.height),
+                **clear_extra)
             self._dispatch(k.clear_tile_ranges, "clear_tile_ranges",
                 thread_count=[num_tiles, 1, 1],
                 tile_start=r.tile_start.storage,
@@ -224,6 +229,15 @@ class Rasterizer(ComputePass):
                             out_buf=r.bucket_offsets, total_buf=r.bucket_offset_total)
 
         with self._marker_group("rasterize"):
+            forward_extra = (
+                {
+                    "projected_2d": r.projected_2d.storage,
+                    "depth_checkpoints": self._geometry.depth_checkpoints.storage,
+                    "rendered_depth": self._geometry.rendered_depth,
+                }
+                if self._geometry is not None
+                else {}
+            )
             # One warp per tile, two pixels per lane, two vertically adjacent tiles per workgroup.
             self._dispatch(k.forward, "forward",
                 thread_count=[self.num_tiles_x * TILE_WIDTH,
@@ -237,4 +251,5 @@ class Rasterizer(ComputePass):
                 raster_checkpoints=r.raster_checkpoints.storage,
                 output_image=r.output_image,
                 gaussian_count_per_pixel=r.gaussian_count_per_pixel,
-                extinction_hardness=contextual.hardness_value)
+                extinction_hardness=contextual.hardness_value,
+                **forward_extra)

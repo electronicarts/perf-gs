@@ -11,7 +11,7 @@ import numpy as np
 import slangpy as spy
 
 from trainer.backend.compute.algorithms import PrefixScan, RadixSort
-from trainer.backend.compute.device import SHADERS_DIR
+from trainer.backend.compute.device import SHADERS_DIR, with_slang_define
 from trainer.backend.compute.gpu import CommandRecorder, GpuRuntime
 from trainer.backend.compute.kernels import KernelLibrary
 from trainer.backend.densify.morton import MortonReorder
@@ -27,7 +27,7 @@ from trainer.backend.optimize.adam import AdamOptimizer
 from trainer.backend.optimize.regularization import Regularizer
 from trainer.backend.render.backward import RasterBackward
 from trainer.backend.render.geometry import (
-    GeometrySupervision,
+    GeometryLoss,
     GeometryTargets,
     GeometryVisualizer,
 )
@@ -109,7 +109,12 @@ class TrainingPipeline:
         slang_session: spy.SlangSession | None = None,
     ) -> None:
         self.device = device
-        self.slang_session = device.slang_session if slang_session is None else slang_session
+        self.geometry_config = geometry_config or GeometrySupervisionConfig()
+        self._geometry_supervision = (not viewer_only) and self.geometry_config.enabled
+        base_session = device.slang_session if slang_session is None else slang_session
+        self.slang_session = with_slang_define(
+            device, base_session, "GEOMETRY_SUPERVISION", self._geometry_supervision
+        )
         self.gpu_lock = gpu_lock if gpu_lock is not None else contextlib.nullcontext()
         self.runtime = GpuRuntime(device, self.gpu_lock)
         self.commands = CommandRecorder(self.runtime)
@@ -128,7 +133,6 @@ class TrainingPipeline:
             raster_config = replace(raster_config, cluster_cull=False)
         self.raster_config = raster_config
         self.loss_config = loss_config or LossConfig()
-        self.geometry_config = geometry_config or GeometrySupervisionConfig()
         self.regularization_config = regularization_config or RegularizationConfig()
         rest = (initial_state or {}).get("features_rest")
         if appearance_config is None and rest is not None and "active_sh_degree" in initial_state:
@@ -139,7 +143,6 @@ class TrainingPipeline:
         self.use_flat_bucket_backward = use_flat_bucket_backward
         self._sh_rest_floats = sh_rest_coeffs(self.appearance_config.sh_degree) * 3
         self._structure_aware = densify_mode == DensificationMode.STRUCTURE_AWARE
-        self._geometry_supervision = (not viewer_only) and self.geometry_config.enabled
 
         self.stbn = (StbnMask.disabled(device) if viewer_only
                      else StbnMask.for_config(device, self.stbn_config))
@@ -186,7 +189,7 @@ class TrainingPipeline:
             self.device, commands, kernels, primitive=b.primitive, raster=b.raster,
             sh=b.sh, scan=self.scan, sort=self.sort, config=self.raster_config,
             width=self.width, height=self.height, num_tiles_x=b.num_tiles_x,
-            num_tiles_y=b.num_tiles_y, capacity=capacity)
+            num_tiles_y=b.num_tiles_y, capacity=capacity, geometry=b.geometry)
         self.targets = self.loss = self.backward = self.regularizer = None
         self.geometry_targets = self.geometry = None
         self._geometry_visualizer: GeometryVisualizer | None = None
@@ -206,14 +209,10 @@ class TrainingPipeline:
                 self.device, commands, b.geometry.target_geometry,
                 self.width, self.height,
             )
-            self.geometry = GeometrySupervision(
-                commands, kernels, rasterizer=self.rasterizer,
-                primitive=b.primitive, raster=b.raster, backward=b.backward,
-                gradients=b.gradients, resources=b.geometry,
-                config=self.geometry_config, width=self.width,
-                height=self.height, capacity=capacity,
-                per_splat=self.use_persplat_backward,
-                per_bucket=self.use_flat_bucket_backward,
+            self.geometry = GeometryLoss(
+                commands, kernels, resources=b.geometry,
+                width=self.width, height=self.height,
+                config=self.geometry_config,
             )
         self.backward = RasterBackward(
             commands, kernels, rasterizer=self.rasterizer, primitive=b.primitive,
@@ -222,7 +221,7 @@ class TrainingPipeline:
             scan=self.scan, capacity=capacity, max_sort_pairs=self.max_sort_pairs,
             per_splat=self.use_persplat_backward, per_bucket=self.use_flat_bucket_backward,
             stbn_compacted=self.stbn_config.backward_compacted,
-            geometry=self.geometry)
+            geometry=b.geometry)
         self.regularizer = Regularizer(
             commands, kernels, primitive=b.primitive, gradients=b.gradients,
             cluster_visible=visible, config=self.regularization_config, capacity=capacity)
@@ -301,8 +300,6 @@ class TrainingPipeline:
         if not self.viewer_only and reset_optimizer:
             self.optimizer.clear_state()
             self.optimizer.reset()
-            if self.geometry is not None:
-                self.geometry.zero_grad()
         if self.buffers.sh_enabled:
             if (not self.viewer_only and reset_optimizer) or features_rest is None:
                 self.primitives.clear_features_rest()
@@ -337,8 +334,6 @@ class TrainingPipeline:
 
     def record_forward(self, camera: Camera, contextual: IterationContextualVariables) -> None:
         self.rasterizer.record(camera, contextual)
-        if self.geometry is not None:
-            self.geometry.record_forward(contextual.hardness_value)
 
     def record_loss(self, contextual: IterationContextualVariables) -> None:
         stbn_kwargs = self._stbn_kwargs(contextual)
@@ -348,8 +343,11 @@ class TrainingPipeline:
                          stbn_kwargs=stbn_kwargs)
         if self.geometry is not None:
             self.geometry_targets.flush()
-            self.geometry.record_loss(target=self.geometry_targets.active,
-                                      stbn_kwargs=stbn_kwargs)
+            self.geometry.record(
+                target=self.geometry_targets.active,
+                camera=self.rasterizer.camera_buffer,
+                stbn_kwargs=stbn_kwargs,
+            )
 
     def record_backward(self, contextual: IterationContextualVariables) -> None:
         self.backward.record(contextual, self._stbn_kwargs(contextual))

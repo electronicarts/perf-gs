@@ -30,6 +30,17 @@ QUALITY_OPACITY_LR_FACTOR = 0.7
 QUALITY_SCALE_ROTATION_DECAY = (3.0, 0.5)
 
 
+def _geometry_enabled(args: argparse.Namespace) -> bool:
+    depth_on = bool(getattr(args, "depth_supervision", False)) and (
+        float(getattr(args, "lambda_depth", 0.0)) > 0.0
+        or float(getattr(args, "lambda_curvature", 0.0)) > 0.0
+    )
+    normal_on = bool(getattr(args, "normal_supervision", False)) and (
+        float(getattr(args, "lambda_normal", 0.0)) > 0.0
+    )
+    return depth_on or normal_on
+
+
 def shader_specialization(args: argparse.Namespace) -> ShaderSpecialization:
     """Compile-time policy; needed before the scene, when the device is created."""
     fraction = float(args.stbn_pixel_fraction)
@@ -45,6 +56,7 @@ def shader_specialization(args: argparse.Namespace) -> ShaderSpecialization:
         splat_kernel=SplatKernel(args.splat_kernel),
         splat_profile_power=float(args.splat_profile_power),
         splat_profile_onset=float(args.splat_profile_onset),
+        geometry_supervision=_geometry_enabled(args),
     )
 
 

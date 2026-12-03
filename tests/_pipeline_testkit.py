@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from _gpu_testkit import get_slang_session
+
 from trainer.backend.compute.execution import TILE_HEIGHT, TILE_WIDTH
 from trainer.backend.compute.fixed_point import fixed_point_format
 from trainer.backend.memory.buffers import GRAD_SCALAR_COMPONENTS
@@ -28,6 +30,10 @@ class TestPipeline(TrainingPipeline):
     def __init__(self, device, width, height, max_splats=500_000, max_sort_pairs=None, *args, **kwargs):
         # Numerical tests exercise both densifiers on the same small pipeline.
         kwargs.setdefault("densify_mode", DensificationMode.STRUCTURE_AWARE)
+        geom_cfg = kwargs.get("geometry_config")
+        if kwargs.get("slang_session") is None and not kwargs.get("viewer_only", False) and geom_cfg is not None and geom_cfg.enabled:
+            defines = {**dict(device.slang_session.desc.compiler_options.defines), "GEOMETRY_SUPERVISION": "1"}
+            kwargs["slang_session"] = get_slang_session(device, defines)
         if max_sort_pairs is None:
             # A splat can emit at most one pair per tile in this image.
             tiles = ((width + TILE_WIDTH - 1) // TILE_WIDTH) * ((height + TILE_HEIGHT - 1) // TILE_HEIGHT)

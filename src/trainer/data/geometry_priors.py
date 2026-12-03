@@ -603,6 +603,7 @@ def prepare_scene_geometry_targets(
     height: int,
     model_name: str = "zipdepth",
     model_path: str = "",
+    derive_normals: bool = True,
     progress: Callable[[int, int], None] | None = None,
 ) -> dict[int, np.ndarray]:
     """Predict, align to COLMAP, and pack ``(H, W, 4)`` float32 geometry targets for all train views."""
@@ -647,8 +648,9 @@ def prepare_scene_geometry_targets(
             height=height,
             proj_matrix=entry.camera.proj_matrix,
             depth=aligned_depth,
-            normal=pred.normal,
+            normal=pred.normal if derive_normals else None,
             confidence=conf,
+            derive_normals_from_depth=derive_normals,
         )
         if progress is not None:
             progress(done, total)

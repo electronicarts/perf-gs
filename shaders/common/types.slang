@@ -9,6 +9,10 @@
 #include "fixed_point.slang"
 #include "primitives/gaussian/types.slang"
 
+#ifndef GEOMETRY_SUPERVISION
+#define GEOMETRY_SUPERVISION 0
+#endif
+
 struct Projected2DGaussian
 {
     float2 mean;            // screen-space center (in pixels)

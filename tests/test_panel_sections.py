@@ -546,6 +546,17 @@ def test_a_collapsed_group_still_says_what_it_holds() -> None:
     assert "structure_aware" in densify.label
 
 
+def test_advanced_settings_groups_are_closed_by_default() -> None:
+    session = _session()
+    panel, view, _ = build(session, "configuration")
+    ready(session)
+    session.toggle_config_detail(True)
+    view.sample()
+    sections = panel.of("section")
+    assert sections
+    assert all(s.info.get("default_open") is False for s in sections)
+
+
 # --------------------------------------------------------------------------
 # notices + diagnostics
 # --------------------------------------------------------------------------

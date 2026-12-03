@@ -10,6 +10,7 @@ import contextlib
 from collections.abc import Callable, Sequence
 from typing import Any
 
+import numpy as np
 import slangpy as spy
 
 from trainer.frontend.viewer.ui import text as textmod
@@ -97,6 +98,7 @@ class Panel:
     def __init__(self, device: spy.Device, *, title: str = "Viewer",
                  anchor: str = "left", thickness: float = 380.0,
                  min_thickness: float = 340.0, scale: float | None = None) -> None:
+        self._device = device
         self._ctx = spy.ui.Context(device)
         # ``thickness``/``min_thickness`` are logical, so the panel holds the same text at any display scale.
         self._dock = Dock(anchor, thickness, min_thickness,
@@ -109,6 +111,10 @@ class Panel:
         self._bindings: list[Callable[[float], None]] = []
         self._failed: set[int] = set()
         self._widget_seq = 0
+        self._default_closed_groups: list[spy.ui.Group] = []
+        self._group_was_visible: dict[int, bool] = {}
+        self._pending_collapse: list[spy.ui.Group] = []
+        self._scratch_tex: spy.Texture | None = None
 
     @property
     def dock(self) -> Dock:
@@ -258,10 +264,18 @@ class Panel:
         return widget
 
     @contextlib.contextmanager
-    def section(self, title: str, **binds: Dynamic):
+    def section(self, title: str, *, default_open: bool = True, **binds: Dynamic):
         """A collapsible section header; widgets built inside the ``with`` block nest under it."""
-        group = spy.ui.Group(self._parent, title)
+        self._widget_seq += 1
+        # ``###id`` keeps the ImGui storage id constant even when a dynamic summary label changes.
+        suffix = f"###s{self._widget_seq}"
+        if "label" in binds:
+            binds["label"] = self._relabel(_as_getter(binds["label"]), suffix)
+        group = spy.ui.Group(self._parent, f"{title}{suffix}")
         self.bind(group, **binds)
+        if not default_open:
+            self._default_closed_groups.append(group)
+            self._group_was_visible[id(group)] = False
         previous, self._parent = self._parent, group
         try:
             yield group
@@ -294,6 +308,135 @@ class Panel:
                 if index not in self._failed:
                     self._failed.add(index)
                     print(f"[Viewer] UI binding #{index} failed: {error}")
+        for group in self._default_closed_groups:
+            now_vis = bool(group.visible)
+            prev_vis = self._group_was_visible.get(id(group), False)
+            self._group_was_visible[id(group)] = now_vis
+            if now_vis and not prev_vis and group not in self._pending_collapse:
+                self._pending_collapse.append(group)
+
+    def needs_collapse_sync(self) -> bool:
+        return bool(self._pending_collapse)
+
+    def sync_collapsed_sections(self) -> None:
+        """Close any ``default_open=False`` groups that just became visible (sgl hardcodes DefaultOpen)."""
+        if not self._pending_collapse:
+            return
+        pending = list(self._pending_collapse)
+        self._pending_collapse.clear()
+
+        scratch_w = 240
+        scratch_h = max(240, int(180 * max(self._dock.scale, 1.0)))
+        if (
+            self._scratch_tex is None
+            or self._scratch_tex.width != scratch_w
+            or self._scratch_tex.height != scratch_h
+        ):
+            self._scratch_tex = self._device.create_texture(
+                type=spy.TextureType.texture_2d,
+                format=spy.Format.rgba8_unorm,
+                width=scratch_w,
+                height=scratch_h,
+                usage=(
+                    spy.TextureUsage.render_target
+                    | spy.TextureUsage.unordered_access
+                    | spy.TextureUsage.shader_resource
+                ),
+                label="ui_collapse_scratch",
+            )
+        tex = self._scratch_tex
+
+        def _render_scratch(*, readback: bool = False) -> np.ndarray | None:
+            self._ctx.begin_frame(scratch_w, scratch_h)
+            enc = self._device.create_command_encoder()
+            if readback:
+                enc.clear_texture_float(tex, clear_value=spy.float4(0.0, 0.0, 0.0, 1.0))
+            self._ctx.end_frame(tex, enc)
+            self._device.submit_command_buffer(enc.finish())
+            if readback:
+                self._device.wait_for_idle()
+                return tex.to_numpy()
+            return None
+
+        saved_pos = spy.float2(self._root.position.x, self._root.position.y)
+        saved_size = spy.float2(self._root.size.x, self._root.size.y)
+        saved_root_vis = self._root.visible
+        root_children = list(self._root.children)
+        saved_child_vis = [(child, bool(child.visible)) for child in root_children]
+
+        try:
+            self._root.visible = True
+            self._root.position = spy.float2(0.0, 0.0)
+            self._root.size = spy.float2(float(scratch_w), float(scratch_h))
+            for child, _ in saved_child_vis:
+                child.visible = False
+
+            empty_img = _render_scratch(readback=True)
+
+            cal_hdr = spy.ui.Group(self._root, "H###_cal_hdr")
+            try:
+                hdr_img = _render_scratch(readback=True)
+            finally:
+                self._root.remove_child(cal_hdr)
+
+            assert empty_img is not None and hdr_img is not None
+            hdr_rows = np.where(np.any(hdr_img != empty_img, axis=(1, 2)))[0]
+            if len(hdr_rows) == 0:
+                return
+            y_bot = int(hdr_rows[-1])
+            click_pos = spy.float2(min(float(scratch_w) * 0.5, 32.0 * max(self._dock.scale, 1.0)),
+                                   0.5 * float(int(hdr_rows[0]) + y_bot))
+
+            for group in pending:
+                if group.parent is not self._root:
+                    continue
+                group_children = list(group.children)
+                saved_gc_vis = [(gc, bool(gc.visible)) for gc in group_children]
+                for gc, _ in saved_gc_vis:
+                    gc.visible = False
+                probe = spy.ui.Text(group, "X")
+                group.visible = True
+                try:
+                    probe_img = _render_scratch(readback=True)
+                    assert probe_img is not None
+                    diff_rows = np.where(np.any(probe_img != empty_img, axis=(1, 2)))[0]
+                    is_open = len(diff_rows) > 0 and int(diff_rows[-1]) > y_bot + 2
+                    if is_open:
+                        ev_move = spy.MouseEvent()
+                        ev_move.type = spy.MouseEventType.move
+                        ev_move.pos = click_pos
+                        self._ctx.handle_mouse_event(ev_move)
+
+                        ev_down = spy.MouseEvent()
+                        ev_down.type = spy.MouseEventType.button_down
+                        ev_down.button = spy.MouseButton.left
+                        ev_down.pos = click_pos
+                        self._ctx.handle_mouse_event(ev_down)
+                        _render_scratch(readback=False)
+
+                        ev_up = spy.MouseEvent()
+                        ev_up.type = spy.MouseEventType.button_up
+                        ev_up.button = spy.MouseButton.left
+                        ev_up.pos = click_pos
+                        self._ctx.handle_mouse_event(ev_up)
+                        _render_scratch(readback=False)
+                finally:
+                    group.remove_child(probe)
+                    for gc, vis in saved_gc_vis:
+                        gc.visible = vis
+                    group.visible = False
+
+            ev_away = spy.MouseEvent()
+            ev_away.type = spy.MouseEventType.move
+            ev_away.pos = spy.float2(-1000.0, -1000.0)
+            self._ctx.handle_mouse_event(ev_away)
+            self._device.wait_for_idle()
+        finally:
+            for child, vis in saved_child_vis:
+                child.visible = vis
+            self._root.position = saved_pos
+            self._root.size = saved_size
+            self._root.visible = saved_root_vis
 
     def handle_keyboard(self, event) -> bool:
         """True if ImGui consumed the event (e.g. typing in a widget)."""
@@ -305,6 +448,8 @@ class Panel:
 
     def begin(self, width: int, height: int, window=None) -> None:
         """Passing the sgl ``window`` lets ImGui drive the mouse cursor (e.g. the border's resize cursor)."""
+        if self._pending_collapse:
+            self.sync_collapsed_sections()
         self._ctx.begin_frame(width, height, window)
 
     def end(self, surface_texture, encoder) -> None:

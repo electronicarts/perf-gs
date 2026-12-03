@@ -139,6 +139,7 @@ class TrainingApplication:
         self.structure_textures: dict[int, Any] = {}
         self.geometry_textures: dict[int, Any] = {}
         self._precomputed_geometry_packs: dict[int, np.ndarray] | None = None
+        self._precomputed_targets: TargetDataset | None = None
         self._stream_targets = False
         self._memory_summary: dict = {}
         self.learning_rate_schedule: LearningRateSchedule | None = None
@@ -264,6 +265,7 @@ class TrainingApplication:
         self.structure_textures = {}
         self.geometry_textures = {}
         self._precomputed_geometry_packs = None
+        self._precomputed_targets = None
         self.scene_context = None
         self.config = None              # re-resolved by _prepare_scene
         self.profiler = None            # already closed by _run_training_and_post
@@ -392,12 +394,25 @@ class TrainingApplication:
 
     def _prepare_target_dataset(self) -> None:
         scene = self._sceneContext
-        self.targets = TargetDataset(
-            scene=scene.colmapScene,
-            width=scene.width,
-            height=scene.height,
-            use_alpha=self.args.w_alpha > 0,
-        )
+        use_alpha = self.args.w_alpha > 0
+        precomputed = self._precomputed_targets
+        self._precomputed_targets = None
+        if (
+            precomputed is not None
+            and precomputed._scene.images is scene.colmapScene.images
+            and precomputed._scene.image_dir == scene.colmapScene.image_dir
+            and precomputed._width == scene.width
+            and precomputed._height == scene.height
+            and precomputed._use_alpha == use_alpha
+        ):
+            self.targets = precomputed
+        else:
+            self.targets = TargetDataset(
+                scene=scene.colmapScene,
+                width=scene.width,
+                height=scene.height,
+                use_alpha=use_alpha,
+            )
         if self.args.write_ground_truths:
             self.targets.write_ground_truths(self.paths.cameras)
 

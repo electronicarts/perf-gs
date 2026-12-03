@@ -372,7 +372,8 @@ def configuration_section(panel: Panel, view: View, setup: TrainingSetup, *,
     for group_key, title in GROUPS:
         settings = [s for s in group_settings(group_key) if s.setting_name not in RUN_SETTINGS]
         if settings:
-            with panel.section(title, label=titled(title, lambda s=settings: _group_summary(setup, s)),
+            with panel.section(title, default_open=False,
+                               label=titled(title, lambda s=settings: _group_summary(setup, s)),
                                visible=lambda: available() and show_all()):
                 for setting in settings:
                     _setting_widget(panel, view, setup, setting)

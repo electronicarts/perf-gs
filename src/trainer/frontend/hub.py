@@ -328,9 +328,10 @@ class TrainingHub:
         state.log(f"preparing training on {scene_dir}")
 
         geom_packs: dict[int, Any] | None = None
+        predecoded_targets = None
         if setup.get("depth_supervision") or setup.get("normal_supervision"):
             try:
-                geom_packs = self._hub_prepare_geometry_priors(scene_dir, setup)
+                geom_packs, predecoded_targets = self._hub_prepare_geometry_priors(scene_dir, setup)
             except Exception as error:                 # noqa: BLE001
                 self._hub_run_failed("predicting monocular geometry priors", error)
                 return
@@ -341,6 +342,7 @@ class TrainingHub:
             # The panel's settings must become the run's args before anything reads them.
             self._apply_hub_setup(setup)
             self.app._precomputed_geometry_packs = geom_packs
+            self.app._precomputed_targets = predecoded_targets
             self.app.prepare_run(scene_dir, self._cached_colmap(scene_dir))
         except Exception as error:                     # noqa: BLE001
             self._hub_run_failed("building the run", error)
@@ -461,9 +463,13 @@ class TrainingHub:
             state.notify("Could not open the folder", ERROR)
             report_exception("[hub] opening the export folder failed", error, state)
 
-    def _hub_prepare_geometry_priors(self, scene_dir: str, setup) -> dict[int, Any]:
+    def _hub_prepare_geometry_priors(self, scene_dir: str, setup) -> tuple[dict[int, Any], Any]:
         """Predict and align geometry priors with live panel progress before rendering is suspended."""
-        from trainer.data.geometry_priors import prepare_scene_geometry_targets
+        from trainer.data.geometry_priors import (
+            download_zipdepth,
+            prepare_scene_geometry_targets,
+            resolve_zipdepth_paths,
+        )
         from trainer.data.targets import TargetDataset
 
         args = self.app.args
@@ -491,11 +497,31 @@ class TrainingHub:
             need_normals,
         )
         if self._geometry_cache is not None and self._geometry_cache[0] == key:
-            return self._geometry_cache[1]
+            return self._geometry_cache[1], None
 
         state = self.app._viewer.state
+        if model.strip().lower() == "zipdepth" and not model_path and not os.environ.get("ZIPDEPTH_PATH", "").strip():
+            try:
+                resolve_zipdepth_paths()
+            except FileNotFoundError:
+                state.begin_activity("Downloading ZipDepth model")
+                download_zipdepth(
+                    log=state.log,
+                    on_progress=lambda done, total: (
+                        state.set_progress(
+                            f"Downloading ZipDepth ({done / (1 << 20):.1f} / {total / (1 << 20):.1f} MiB)",
+                            done / total,
+                        )
+                        if total > 0
+                        else state.begin_activity(f"Downloading ZipDepth ({done / (1 << 20):.1f} MiB)")
+                    ),
+                )
+
+        state.begin_activity("Decoding training images")
+        targets = TargetDataset(
+            scene=colmap_scene, width=width, height=height, use_alpha=self.app.args.w_alpha > 0
+        )
         state.begin_activity(f"Predicting {model} depth & normal priors")
-        targets = TargetDataset(scene=colmap_scene, width=width, height=height, use_alpha=False)
         packed = prepare_scene_geometry_targets(
             scene_dir=scene_dir,
             colmap_scene=colmap_scene,
@@ -512,7 +538,7 @@ class TrainingHub:
         )
         self._geometry_cache = (key, packed)
         state.begin_activity("Preparing training images and GPU buffers")
-        return packed
+        return packed, targets
 
     def _hub_clear_session(self, *, notify: bool = True) -> None:
         """Forget the dataset and the finished run so the hub can start over.

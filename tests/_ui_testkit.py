@@ -110,8 +110,9 @@ class RecordingPanel:
     # ---- the Panel surface a section may use -------------------------
 
     @contextlib.contextmanager
-    def section(self, title: str, **binds):
-        section = Declared("section", title=title, label=title, binds=binds)
+    def section(self, title: str, *, default_open: bool = True, **binds):
+        section = Declared("section", title=title, label=title,
+                           default_open=default_open, binds=binds)
         self.widgets.append(section)
         first = len(self.widgets)
         yield

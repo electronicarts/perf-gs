@@ -114,3 +114,79 @@ def test_ids_are_stable_across_frames(gpu_device) -> None:
     assert len(set(ids)) == len(ids), f"ids collided: {first}"
     # The visible half is untouched — the suffix must not leak into the caption.
     assert [label.split("##")[0] for label in first][:2] == ["Train", "Train"]
+
+
+def test_default_closed_sections_render_collapsed_when_opened(gpu_device) -> None:
+    """Advanced training settings groups start closed when opened (and re-opened),
+    rather than expanding all 8 groups at once."""
+    import numpy as np
+    import slangpy as spy
+    from trainer.frontend.viewer.session import DatasetInfo, MODE_HUB, Session
+    from trainer.frontend.viewer.ui import sections as sections_module
+
+    session = Session(MODE_HUB)
+    session.dataset_ready(
+        DatasetInfo(
+            path="D:/data/counter",
+            kind="colmap",
+            images=240,
+            width=1558,
+            height=1038,
+            points=155_767,
+            scene_dir="D:/data/counter",
+        )
+    )
+    view = session.view()
+
+    panel_closed = Panel(gpu_device, title="PERF-GS", thickness=430.0, scale=1.0)
+    sections_module.configuration_section(
+        panel_closed,
+        view,
+        session.setup,
+        show_all=lambda: view.show_all_config,
+        toggle_all=session.toggle_config_detail,
+    )
+
+    panel_open = Panel(gpu_device, title="PERF-GS", thickness=430.0, scale=1.0)
+    with panel_open.section("SCHEDULE", default_open=True):
+        panel_open.text("  expanded row 1")
+        panel_open.text("  expanded row 2")
+        panel_open.text("  expanded row 3")
+
+    tex = gpu_device.create_texture(
+        type=spy.TextureType.texture_2d,
+        format=spy.Format.rgba8_unorm,
+        width=430,
+        height=700,
+        usage=(
+            spy.TextureUsage.render_target
+            | spy.TextureUsage.unordered_access
+            | spy.TextureUsage.shader_resource
+        ),
+    )
+
+    def render_panel(p: Panel) -> np.ndarray:
+        view.sample()
+        p.layout(430, 700)
+        p.refresh()
+        p.begin(430, 700)
+        enc = gpu_device.create_command_encoder()
+        enc.clear_texture_float(tex, clear_value=spy.float4(0.0, 0.0, 0.0, 1.0))
+        p.end(tex, enc)
+        gpu_device.submit_command_buffer(enc.finish())
+        gpu_device.wait_for_idle()
+        return tex.to_numpy()
+
+    # Initially hidden -> open Advanced training settings -> all 8 groups must fit compactly (< 280px).
+    render_panel(panel_closed)
+    session.toggle_config_detail(True)
+    img = render_panel(panel_closed)
+    # Content pixels inside the 380px panel (x=10..300) must stop right after the 8 collapsed headers.
+    bg = img[500, 150, :3]
+    active_rows = np.where(np.any(np.abs(img[:650, 10:300, :3].astype(int) - bg.astype(int)) > 8, axis=(1, 2)))[0]
+    assert len(active_rows) > 0
+    assert int(active_rows[-1]) < 300, (
+        f"Expected all 8 advanced groups to render collapsed (<300px tall), "
+        f"but content extended to y={int(active_rows[-1])}"
+    )
+

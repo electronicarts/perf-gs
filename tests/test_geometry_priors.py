@@ -19,6 +19,7 @@ from trainer.data.geometry_priors import (
     align_monocular_depth,
     available_geometry_predictors,
     create_geometry_predictor,
+    download_zipdepth,
     fit_scale_shift_l1,
     prepare_scene_geometry_targets,
     register_geometry_predictor,
@@ -153,3 +154,48 @@ def test_zipdepth_predictor_matches_upstream_inference_and_aligns_scene(tmp_path
         # Aligned depths must sit in the synthetic scene's physical depth range (~1.5..6.0).
         med_d = float(np.median(arr[valid_d, 0]))
         assert 1.0 < med_d < 8.0
+
+
+def test_download_zipdepth_extracts_package_and_checkpoint_from_archive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import zipfile
+
+    archive_file = tmp_path / "mock_zipdepth.zip"
+    with zipfile.ZipFile(archive_file, "w") as zf:
+        zf.writestr("ZipDepth-main/zipdepth/__init__.py", "__version__ = '0.1'\n")
+        zf.writestr("ZipDepth-main/zipdepth/model/architecture.py", "# stub\n")
+        zf.writestr("ZipDepth-main/checkpoints/zipdepth_base.pth", b"MOCK_WEIGHTS")
+        zf.writestr("ZipDepth-main/LICENSE", "MIT License\n")
+        zf.writestr("ZipDepth-main/assets/examples/huge_video.mp4", b"SKIP_ME")
+
+    dest = tmp_path / ".zipdepth" / "ZipDepth"
+    progress_events: list[tuple[int, int]] = []
+    repo_dir, ckpt_path = download_zipdepth(
+        dest,
+        archive_url=archive_file.as_uri(),
+        log=lambda _msg: None,
+        on_progress=lambda done, total: progress_events.append((done, total)),
+    )
+    assert repo_dir == dest.resolve()
+    assert ckpt_path == (dest / "checkpoints" / "zipdepth_base.pth").resolve()
+    assert (dest / "zipdepth" / "model" / "architecture.py").is_file()
+    assert (dest / "LICENSE").is_file()
+    assert not (dest / "assets").exists()
+    assert len(progress_events) >= 1
+
+    # Verify resolve_zipdepth_paths auto-downloads when local candidates are absent.
+    fresh_dest = tmp_path / "auto_cache" / "ZipDepth"
+    monkeypatch.delenv("ZIPDEPTH_PATH", raising=False)
+    monkeypatch.setattr("trainer.data.geometry_priors.default_zipdepth_dir", lambda: fresh_dest)
+    monkeypatch.setattr("trainer.data.geometry_priors.REPO_ROOT", tmp_path / "isolated_repo")
+    monkeypatch.setattr("trainer.data.geometry_priors.Path.home", lambda: tmp_path / "isolated_home")
+    monkeypatch.setattr("trainer.data.geometry_priors.ZIPDEPTH_ARCHIVE_URL", archive_file.as_uri())
+
+    with pytest.raises(FileNotFoundError):
+        resolve_zipdepth_paths(auto_download=False)
+
+    auto_repo, auto_ckpt = resolve_zipdepth_paths(auto_download=True, log=lambda _msg: None)
+    assert auto_repo == fresh_dest.resolve()
+    assert auto_ckpt.read_bytes() == b"MOCK_WEIGHTS"
+

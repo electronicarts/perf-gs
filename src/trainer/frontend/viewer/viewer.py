@@ -269,6 +269,7 @@ class FlyCamera:
 MOVE_TAGS = frozenset({"w", "a", "s", "d", "q", "e", "r", "t"})
 ROLL_SPEED_DEG_S = 60.0
 TRAINING_SCENE_FPS = 15.0
+ACTIVITY_UI_FPS = 10.0
 
 
 class _CameraRig:
@@ -1026,6 +1027,9 @@ class Viewer:
                 w, h = surf_w, surf_h
                 ui.layout(w, h)
                 ui.refresh()
+                if ui.needs_collapse_sync():
+                    with self.runtime.queue_scope():
+                        ui.sync_collapsed_sections()
                 surface_tex = surface.acquire_next_image()
                 if surface_tex is None:      # can happen transiently on resize
                     return
@@ -1036,7 +1040,13 @@ class Viewer:
                     vis_mode = self.visualization_mode
                     vis_pass = (None if vis_mode is VisualizationMode.RGB
                                 else self._pipeline.geometry_visualizer())
-                    if self._scene_due(now):
+                    navigating = bool(keys.held) or bool(mouse["captured"])
+                    scene_due = (
+                        self._scene_dirty.is_set() or navigating or self._last_scene_s == 0.0
+                        if (view.activity.active and not self._training_active)
+                        else self._scene_due(now)
+                    )
+                    if scene_due:
                         camera = self._rig.camera(self.width, self.height, w / h)
                         with self._pipeline.commands.attached(batch):
                             self._pipeline.rasterize(camera)
@@ -1110,9 +1120,17 @@ class Viewer:
                     self._stop_event.set()
                     break
 
-                # Even a cached scene submits a UI pass and presents on the training GPU.
-                # Wait outside both locks, and count time already spent drawing this frame.
-                remaining = self._training_frame_interval() - (time.perf_counter() - now)
+                # Even a cached scene submits a UI pass and presents on the training GPU,
+                # and sgl's wait_for_submit holds the GIL for the entire present/vsync wait.
+                # Pace UI-only frames during background setup activities so worker threads aren't starved.
+                frame_interval = self._training_frame_interval()
+                if (
+                    not frame_interval
+                    and view.activity.active
+                    and not (keys.held or mouse["captured"])
+                ):
+                    frame_interval = 1.0 / ACTIVITY_UI_FPS
+                remaining = frame_interval - (time.perf_counter() - now)
                 if remaining > 0:
                     self._stop_event.wait(remaining)
 

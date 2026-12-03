@@ -45,23 +45,25 @@ def camera_intrinsics(proj_matrix: np.ndarray, width: int, height: int) -> tuple
 def oct_encode(normals: np.ndarray, valid_mask: np.ndarray | None = None) -> np.ndarray:
     """Encode ``(..., 3)`` unit normals onto ``[-1, 1]^2``; invalid slots receive ``OCT_INVALID_SENTINEL``."""
     n = np.asarray(normals, dtype=np.float32)
-    out = np.full((*n.shape[:-1], 2), OCT_INVALID_SENTINEL, dtype=np.float32)
-    norm_len = np.linalg.norm(n, axis=-1)
-    good = norm_len > 1e-6
+    nx = n[..., 0]
+    ny = n[..., 1]
+    nz = n[..., 2]
+    good = (nx * nx + ny * ny + nz * nz) > 1e-12
     if valid_mask is not None:
         good = good & np.asarray(valid_mask, dtype=bool)
     if not np.any(good):
-        return out
+        return np.full((*n.shape[:-1], 2), OCT_INVALID_SENTINEL, dtype=np.float32)
 
-    ng = n[good]
-    l1 = np.maximum(np.abs(ng[..., 0]) + np.abs(ng[..., 1]) + np.abs(ng[..., 2]), 1e-12)
-    p = ng / l1[..., None]
-    xy = p[..., :2].copy()
-    neg = p[..., 2] < 0.0
-    if np.any(neg):
-        sign_xy = np.where(p[neg, :2] >= 0.0, 1.0, -1.0).astype(np.float32)
-        xy[neg] = (1.0 - np.abs(p[neg, 1::-1])) * sign_xy
-    out[good] = xy
+    inv_l1 = 1.0 / np.maximum(np.abs(nx) + np.abs(ny) + np.abs(nz), 1e-12)
+    px = nx * inv_l1
+    py = ny * inv_l1
+    neg = nz < 0.0
+    ox = np.where(neg, (1.0 - np.abs(py)) * np.where(px >= 0.0, 1.0, -1.0), px)
+    oy = np.where(neg, (1.0 - np.abs(px)) * np.where(py >= 0.0, 1.0, -1.0), py)
+
+    out = np.empty((*n.shape[:-1], 2), dtype=np.float32)
+    out[..., 0] = np.where(good, ox, OCT_INVALID_SENTINEL)
+    out[..., 1] = np.where(good, oy, OCT_INVALID_SENTINEL)
     return out
 
 
@@ -120,22 +122,19 @@ def normals_from_depth(
         patch_valid = patch_valid & (d_max <= max_jump_ratio * np.maximum(d_min, 1e-5))
 
     fx, fy, cx, cy = camera_intrinsics(proj_matrix, w, h)
-    ys_grid, xs_grid = np.meshgrid(
-        np.arange(r, h - r, dtype=np.float32) + 0.5,
-        np.arange(r, w - r, dtype=np.float32) + 0.5,
-        indexing="ij",
-    )
+    ys_col = (np.arange(r, h - r, dtype=np.float32) + 0.5)[:, None]
+    xs_row = (np.arange(r, w - r, dtype=np.float32) + 0.5)[None, :]
     d_center = d[r : h - r, r : w - r]
     nx = fx * du
     ny = fy * dv
-    nz = -(d_center + (xs_grid - cx) * du + (ys_grid - cy) * dv)
-    n_raw = np.stack([nx, ny, nz], axis=-1)
-    inv_len = 1.0 / np.sqrt(np.sum(n_raw * n_raw, axis=-1, keepdims=True) + 1e-12)
-    n_unit = n_raw * inv_len
+    nz = -(d_center + (xs_row - cx) * du + (ys_col - cy) * dv)
+    inv_len = 1.0 / np.sqrt(nx * nx + ny * ny + nz * nz + 1e-12)
 
     out_valid = np.zeros((h, w), dtype=bool)
     out_valid[r : h - r, r : w - r] = patch_valid
-    normals[r : h - r, r : w - r] = np.where(patch_valid[..., None], n_unit, 0.0)
+    normals[r : h - r, r : w - r, 0] = np.where(patch_valid, nx * inv_len, 0.0)
+    normals[r : h - r, r : w - r, 1] = np.where(patch_valid, ny * inv_len, 0.0)
+    normals[r : h - r, r : w - r, 2] = np.where(patch_valid, nz * inv_len, 0.0)
     return normals, out_valid
 
 
@@ -152,7 +151,7 @@ def sobel_edge_confidence(rgb_srgb: np.ndarray, *, floor: float = 0.05) -> np.nd
     scale = float(np.percentile(mag[::4, ::4] if mag.size >= 4096 else mag, 99.0))
     if scale <= 1e-6:
         return np.ones_like(luma, dtype=np.float32)
-    norm_grad = np.clip(mag / scale, 0.0, 1.0)
+    norm_grad = np.clip(mag * (1.0 / scale), 0.0, 1.0)
     return np.clip(1.0 - norm_grad, floor, 1.0).astype(np.float32)
 
 

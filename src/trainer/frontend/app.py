@@ -684,6 +684,10 @@ class TrainingApplication:
             )
             psnr = quality.get("psnr_srgb") or 0.0
             count = self._pipeline.primitives.count()
+            if quality.get("detail_kept") is not None:
+                print(f"[quality] held-out PSNR {psnr:.2f} dB, SSIM {quality['ssim_srgb']:.4f}, "
+                      f"detail kept {100 * quality['detail_kept']:.0f}%, GMSD {quality['gmsd']:.4f} "
+                      f"(lower = edges closer to the photos)", flush=True)
         else:
             psnr, count = eval_test_psnr_srgb(
                 self._pipeline, sceneContext.colmapScene,
@@ -698,6 +702,8 @@ class TrainingApplication:
         if self.args.final_test_psnr:
             (self.paths.root / "test_psnr.json").write_text(json.dumps({
                 "psnr_srgb": psnr,
+                "detail_kept": quality.get("detail_kept"),
+                "gmsd": quality.get("gmsd"),
                 "n_gaussians": count,
                 "n_test_cams": len(sceneContext.test_indices),
                 "train_wall_s": result.wall_time_seconds,

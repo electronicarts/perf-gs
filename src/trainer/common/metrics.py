@@ -72,3 +72,29 @@ def ssim(rendered: np.ndarray, target: np.ndarray) -> float:
                     ((mu_x2 + mu_y2 + C1) * (sigma_x2 + sigma_y2 + C2)))
         ssim_channels.append(ssim_map)
     return float(np.mean(ssim_channels))
+
+
+def _luma_gradient(image: np.ndarray) -> np.ndarray:
+    """Sobel gradient magnitude of the Rec. 709 luma of an (H, W, 3) image in [0, 1]."""
+    luma = np.asarray(image[..., :3], np.float32) @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+    padded = np.pad(luma, 1, mode="edge")
+    gx = ((padded[:-2, 2:] + 2 * padded[1:-1, 2:] + padded[2:, 2:])
+          - (padded[:-2, :-2] + 2 * padded[1:-1, :-2] + padded[2:, :-2]))
+    gy = ((padded[2:, :-2] + 2 * padded[2:, 1:-1] + padded[2:, 2:])
+          - (padded[:-2, :-2] + 2 * padded[:-2, 1:-1] + padded[:-2, 2:]))
+    return np.hypot(gx, gy)
+
+
+def detail_kept(rendered: np.ndarray, target: np.ndarray) -> float:
+    """Share of the photo's fine-detail (gradient) energy the render reproduces; 1 = as sharp
+    as the photo, lower = blurrier. Not a match score: pair it with GMSD."""
+    photo = float(_luma_gradient(target).mean())
+    return float(_luma_gradient(rendered).mean() / photo) if photo > 0 else 1.0
+
+
+def gmsd(rendered: np.ndarray, target: np.ndarray, c: float = 0.0026) -> float:
+    """Gradient Magnitude Similarity Deviation (Xue et al. 2014): how unevenly the render's edges
+    match the photo's. Lower is better; 0 = identical gradient structure."""
+    gr, gt = _luma_gradient(rendered) / 4.0, _luma_gradient(target) / 4.0
+    similarity = (2 * gr * gt + c) / (gr * gr + gt * gt + c)
+    return float(similarity.std())

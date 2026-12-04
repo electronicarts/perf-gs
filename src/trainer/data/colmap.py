@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import struct
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -12,12 +13,41 @@ from trainer.data.dataset import Camera
 
 _SH_C0 = 0.28209479177387814
 
+
+@dataclass(frozen=True)
+class _CameraModel:
+    model_id: int
+    name: str
+    num_params: int
+    isotropic: bool
+    distortion: str | None  # None, "opencv", or "fisheye"
+
+
+# COLMAP sensor_models.h IDs and parameter counts.
+_CAMERA_MODELS = (
+    _CameraModel(0, "SIMPLE_PINHOLE", 3, isotropic=True, distortion=None),
+    _CameraModel(1, "PINHOLE", 4, isotropic=False, distortion=None),
+    _CameraModel(2, "SIMPLE_RADIAL", 4, isotropic=True, distortion="opencv"),
+    _CameraModel(3, "RADIAL", 5, isotropic=True, distortion="opencv"),
+    _CameraModel(4, "OPENCV", 8, isotropic=False, distortion="opencv"),
+    _CameraModel(5, "OPENCV_FISHEYE", 8, isotropic=False, distortion="fisheye"),
+    _CameraModel(6, "FULL_OPENCV", 12, isotropic=False, distortion="opencv"),
+    _CameraModel(8, "SIMPLE_RADIAL_FISHEYE", 4, isotropic=True, distortion="fisheye"),
+    _CameraModel(9, "RADIAL_FISHEYE", 5, isotropic=True, distortion="fisheye"),
+)
+_MODELS_BY_ID = {spec.model_id: spec for spec in _CAMERA_MODELS}
+_MODELS_BY_NAME = {spec.name: spec for spec in _CAMERA_MODELS}
+# Known COLMAP models without OpenCV equivalents, with parameter counts so binary reads stay aligned.
+_UNSUPPORTED_BIN_PARAMS = {7: ("FOV", 5), 10: ("THIN_PRISM_FISHEYE", 12)}
+
+
 @dataclass
 class ColmapImageEntry:
     # image id starts at 1
     image_id: int
     image_name: str
     camera: Camera
+    undistort_maps: tuple[np.ndarray, np.ndarray] | None = None
 
 
 @dataclass
@@ -40,8 +70,43 @@ def _quat_wxyz_to_rotmat(q: np.ndarray) -> np.ndarray:
     ], dtype=np.float64)
 
 
+def _build_camera_record(
+    spec: _CameraModel,
+    width: int,
+    height: int,
+    params: Sequence[float] | tuple[float, ...],
+) -> dict:
+    if len(params) != spec.num_params:
+        raise ValueError(
+            f"COLMAP camera model {spec.name} expects {spec.num_params} params, got {len(params)}"
+        )
+    if spec.isotropic:
+        f_, cx, cy = params[:3]
+        fx = fy = float(f_)
+        raw_dist = params[3:]
+    else:
+        fx, fy, cx, cy = (float(v) for v in params[:4])
+        raw_dist = params[4:]
+    if spec.distortion is None:
+        dist_coeffs: tuple[float, ...] = ()
+    else:
+        # OpenCV and cv2.fisheye require at least 4 coeffs (k1, k2, p1/k3, p2/k4); FULL_OPENCV uses 8.
+        dist_coeffs = tuple(float(c) for c in raw_dist) + (0.0,) * max(0, 4 - len(raw_dist))
+    return {
+        "model": spec.name,
+        "width": width,
+        "height": height,
+        "fx": fx,
+        "fy": fy,
+        "cx": float(cx),
+        "cy": float(cy),
+        "distortion": spec.distortion,
+        "dist_coeffs": dist_coeffs,
+    }
+
+
 def _parse_cameras(path: Path) -> dict[int, dict]:
-    """Return dict of camera_id -> {model, width, height, fx, fy, cx, cy}."""
+    """Return dict of camera_id -> {model, width, height, fx, fy, cx, cy, ...}."""
     cameras: dict[int, dict] = {}
     with path.open("r") as f:
         for line in f:
@@ -54,17 +119,10 @@ def _parse_cameras(path: Path) -> dict[int, dict]:
             width = int(parts[2])
             height = int(parts[3])
             params = [float(p) for p in parts[4:]]
-            if model == "SIMPLE_PINHOLE":
-                f_, cx, cy = params
-                fx = fy = f_
-            elif model == "PINHOLE":
-                fx, fy, cx, cy = params
-            else:
+            spec = _MODELS_BY_NAME.get(model)
+            if spec is None:
                 raise ValueError(f"unsupported COLMAP camera model {model}")
-            cameras[cam_id] = {
-                "model": model, "width": width, "height": height,
-                "fx": fx, "fy": fy, "cx": cx, "cy": cy,
-            }
+            cameras[cam_id] = _build_camera_record(spec, width, height, params)
     return cameras
 
 
@@ -149,26 +207,115 @@ def _parse_cameras_bin(path: Path) -> dict[int, dict]:
         num_cameras = struct.unpack("<Q", f.read(8))[0]
         for _ in range(num_cameras):
             cam_id, model_id, w, h = struct.unpack("<iIQQ", f.read(24))
-            # Model IDs: 0=SIMPLE_PINHOLE(3), 1=PINHOLE(4), ...
-            if model_id == 0:
-                params = struct.unpack("<3d", f.read(24))
-                fx = fy = params[0]
-                cx, cy = params[1], params[2]
-                model = "SIMPLE_PINHOLE"
-            elif model_id == 1:
-                params = struct.unpack("<4d", f.read(32))
-                fx, fy, cx, cy = params
-                model = "PINHOLE"
-            else:
-                # Skip unknown models - read param count from model table
-                num_params = {2: 4, 3: 5, 4: 5, 5: 12}.get(model_id, 4)
+            spec = _MODELS_BY_ID.get(model_id)
+            if spec is not None:
+                params = struct.unpack(f"<{spec.num_params}d", f.read(spec.num_params * 8))
+                cameras[cam_id] = _build_camera_record(spec, int(w), int(h), params)
+            elif model_id in _UNSUPPORTED_BIN_PARAMS:
+                _, num_params = _UNSUPPORTED_BIN_PARAMS[model_id]
                 f.read(num_params * 8)
-                continue
-            cameras[cam_id] = {
-                "model": model, "width": int(w), "height": int(h),
-                "fx": fx, "fy": fy, "cx": cx, "cy": cy,
-            }
+            else:
+                raise ValueError(f"unsupported COLMAP camera model id {model_id}")
     return cameras
+
+
+def _has_distortion(cam: dict) -> bool:
+    return cam.get("distortion") is not None and any(c != 0.0 for c in cam.get("dist_coeffs", ()))
+
+
+def _scaled_cv_intrinsics(
+    cam: dict, width: int, height: int,
+) -> tuple[np.ndarray, float, float, float, float]:
+    sx = width / cam["width"]
+    sy = height / cam["height"]
+    fx = cam["fx"] * sx
+    fy = cam["fy"] * sy
+    cx = cam["cx"] * sx
+    cy = cam["cy"] * sy
+    # COLMAP places pixel (0, 0) center at (0.5, 0.5); OpenCV places it at (0.0, 0.0).
+    K = np.array([[fx, 0.0, cx - 0.5], [0.0, fy, cy - 0.5], [0.0, 0.0, 1.0]], dtype=np.float64)
+    return K, fx, fy, cx, cy
+
+
+def _solve_undistortion(
+    cam: dict, width: int, height: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Return ``(K, dist, new_K)`` in OpenCV pixel coordinates, or ``None`` if pinhole."""
+    if not _has_distortion(cam):
+        return None
+    import cv2
+
+    K, _, _, _, _ = _scaled_cv_intrinsics(cam, width, height)
+    dist = np.asarray(cam["dist_coeffs"], dtype=np.float64)
+    size = (width, height)
+    if cam["distortion"] == "fisheye":
+        new_K = cv2.fisheye.estimateNewCameraMatrixForUndistortRectify(
+            K, dist, size, np.eye(3), balance=0.0,
+        )
+    else:
+        new_K, _ = cv2.getOptimalNewCameraMatrix(K, dist, size, alpha=0.0, newImgSize=size)
+    # Guard against degenerate inverse estimates on extreme wide-angle border samples.
+    if not (np.isfinite(new_K).all() and new_K[0, 0] > 0.0 and new_K[1, 1] > 0.0):
+        new_K = K.copy()
+    return K, dist, new_K
+
+
+def _calibrate_camera_view(
+    cam: dict, width: int, height: int,
+) -> tuple[float, float, float, float, tuple[np.ndarray, np.ndarray] | None]:
+    """Return undistorted ``(fx, fy, cx, cy, remap_xy)`` at target ``(width, height)``."""
+    solved = _solve_undistortion(cam, width, height)
+    if solved is None:
+        _, fx, fy, cx, cy = _scaled_cv_intrinsics(cam, width, height)
+        return fx, fy, cx, cy, None
+
+    import cv2
+
+    K, dist, new_K = solved
+    size = (width, height)
+    if cam["distortion"] == "fisheye":
+        map_x, map_y = cv2.fisheye.initUndistortRectifyMap(
+            K, dist, np.eye(3), new_K, size, cv2.CV_32FC1,
+        )
+    else:
+        map_x, map_y = cv2.initUndistortRectifyMap(K, dist, None, new_K, size, cv2.CV_32FC1)
+    return (
+        float(new_K[0, 0]),
+        float(new_K[1, 1]),
+        float(new_K[0, 2] + 0.5),
+        float(new_K[1, 2] + 0.5),
+        (map_x, map_y),
+    )
+
+
+def _undistort_points(
+    xy: np.ndarray, cam: dict, width: int, height: int,
+) -> tuple[np.ndarray, float, float, float, float]:
+    """Map COLMAP 2D observations into the undistorted ``(width, height)`` view and intrinsics."""
+    pts_raw = np.asarray(xy, dtype=np.float64)
+    scale = np.array([width / cam["width"], height / cam["height"]], dtype=np.float64)
+    pts_scaled = pts_raw * scale
+    solved = _solve_undistortion(cam, width, height)
+    if solved is None:
+        _, fx, fy, cx, cy = _scaled_cv_intrinsics(cam, width, height)
+        return pts_scaled, fx, fy, cx, cy
+
+    K, dist, new_K = solved
+    fx = float(new_K[0, 0])
+    fy = float(new_K[1, 1])
+    cx = float(new_K[0, 2] + 0.5)
+    cy = float(new_K[1, 2] + 0.5)
+    if len(pts_scaled) == 0:
+        return pts_scaled, fx, fy, cx, cy
+
+    import cv2
+
+    pts_cv = (pts_scaled - 0.5).reshape(-1, 1, 2)
+    if cam["distortion"] == "fisheye":
+        undist = cv2.fisheye.undistortPoints(pts_cv, K, dist, P=new_K)
+    else:
+        undist = cv2.undistortPoints(pts_cv, K, dist, P=new_K)
+    return undist.reshape(-1, 2) + 0.5, fx, fy, cx, cy
 
 
 def _parse_images_bin(path: Path, track_names: set[str] | None = None) -> list[dict]:
@@ -268,7 +415,12 @@ def load_colmap(
 
     size_counts: dict[tuple[int, int], int] = {}
     for rec in imgs:
-        cam = cams[rec["camera_id"]]
+        cam_id = rec["camera_id"]
+        cam = cams.get(cam_id)
+        if cam is None:
+            raise ValueError(
+                f"image {rec['name']} references unsupported COLMAP camera id {cam_id}"
+            )
         key = (cam["width"], cam["height"])
         size_counts[key] = size_counts.get(key, 0) + 1
     # Ties break on pixel count, so the choice never depends on dict order.
@@ -300,28 +452,31 @@ def load_colmap(
         if height is None:
             height = disk_h if disk_h is not None else native_h // downsample
 
+    # Precompute projection matrices and undistortion maps once per camera model record.
+    calibrated: dict[int, tuple[np.ndarray, tuple[np.ndarray, np.ndarray] | None]] = {}
     image_entries: list[ColmapImageEntry] = []
     for rec in imgs:
-        cam = cams[rec["camera_id"]]
-        # Per-camera scale: load_colmap_image stretches each view to the target from its own size.
-        sx = width / cam["width"]
-        sy = height / cam["height"]
+        cam_id = rec["camera_id"]
+        cam = cams[cam_id]
+        if cam_id not in calibrated:
+            fx, fy, cx, cy, maps = _calibrate_camera_view(cam, width, height)
+            proj = _projection_matrix(
+                fx=fx, fy=fy, cx=cx, cy=cy, width=width, height=height,
+            ).astype(np.float32)
+            calibrated[cam_id] = (proj, maps)
+        proj, maps = calibrated[cam_id]
         view = _view_matrix(
             rec["qw"], rec["qx"], rec["qy"], rec["qz"],
             rec["tx"], rec["ty"], rec["tz"],
         )
-        proj = _projection_matrix(
-            fx=cam["fx"] * sx, fy=cam["fy"] * sy,
-            cx=cam["cx"] * sx, cy=cam["cy"] * sy,
-            width=width, height=height,
-        )
         camera = Camera(
             view_matrix=view.astype(np.float32),
-            proj_matrix=proj.astype(np.float32),
+            proj_matrix=proj.copy(),
             image_size=(width, height),
         )
         image_entries.append(ColmapImageEntry(
             image_id=rec["image_id"], image_name=rec["name"], camera=camera,
+            undistort_maps=maps,
         ))
 
     n = pts3d.shape[0]
@@ -368,6 +523,19 @@ def load_colmap(
     )
 
 
+def _resize_image(array: np.ndarray, width: int, height: int) -> np.ndarray:
+    import cv2
+
+    if (array.shape[1], array.shape[0]) == (width, height):
+        return array
+    # INTER_AREA degenerates to nearest-neighbour when enlarging (off-size undistorted views).
+    shrinking = width <= array.shape[1] and height <= array.shape[0]
+    return cv2.resize(
+        array, (width, height),
+        interpolation=cv2.INTER_AREA if shrinking else cv2.INTER_LINEAR,
+    )
+
+
 def load_colmap_image(entry: ColmapImageEntry, image_dir: Path, width: int, height: int,
                load_alpha: bool = False) -> np.ndarray:
     """Read a PNG/JPG as float32 sRGB in [0, 1] at (width, height).
@@ -401,16 +569,18 @@ def load_colmap_image(entry: ColmapImageEntry, image_dir: Path, width: int, heig
     else:
         raise OSError(f"unsupported {channels}-channel image: {path}")
 
-    if (array.shape[1], array.shape[0]) != (width, height):
-        # INTER_AREA degenerates to nearest-neighbour when enlarging (off-size undistorted views).
-        shrinking = width <= array.shape[1] and height <= array.shape[0]
-        array = cv2.resize(array, (width, height),
-                           interpolation=cv2.INTER_AREA if shrinking
-                           else cv2.INTER_LINEAR)
+    maps = getattr(entry, "undistort_maps", None)
+    remap_w, remap_h = (maps[0].shape[1], maps[0].shape[0]) if maps is not None else (width, height)
+    array = _resize_image(array, remap_w, remap_h)
     # cv2.multiply frees the GIL numpy's cast holds; a bare scalar would only scale channel 0.
     if array.dtype.kind in "ui":
         scale = 1.0 / float(np.iinfo(array.dtype).max)
         array = cv2.multiply(array, (scale,) * 4, dtype=cv2.CV_32F)
     else:
         array = array.astype(np.float32)
+    if maps is not None:
+        array = cv2.remap(
+            array, maps[0], maps[1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE,
+        )
+        array = _resize_image(array, width, height)
     return np.ascontiguousarray(array)

@@ -9,18 +9,21 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from trainer.data.colmap import _find_sparse_dir, _parse_cameras_bin, _parse_images_bin
+from trainer.data.colmap import (
+    _find_sparse_dir,
+    _parse_cameras_bin,
+    _parse_images_bin,
+    _undistort_points,
+)
 
 
 def _sample_tracks(features, intrinsics, image):
     xy, ids = features["xy"], features["id"]
-    size = np.array([intrinsics["width"], intrinsics["height"]])
-    center = [intrinsics["cx"], intrinsics["cy"]]
-    focal = [intrinsics["fx"], intrinsics["fy"]]
-    rays = (xy - center) / focal
-    log_gain = (-2 / 2.2) * np.log1p(np.sum(rays * rays, axis=1))
     height, width = image.shape[:2]
-    pixels = (xy * [width, height] / size - .5).astype(np.float32)
+    undist_xy, fx, fy, cx, cy = _undistort_points(xy, intrinsics, width, height)
+    rays = (undist_xy - [cx, cy]) / [fx, fy]
+    log_gain = (-2 / 2.2) * np.log1p(np.sum(rays * rays, axis=1))
+    pixels = (undist_xy - .5).astype(np.float32)
     radius = max(1., width / 720)
     inside = (np.minimum(pixels, [width - 1, height - 1] - pixels) > radius + 2).all(axis=1)
     active = np.flatnonzero(inside)

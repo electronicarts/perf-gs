@@ -59,13 +59,16 @@ class ToolsState(StrEnum):
 MODE_TRAIN = "train"
 MODE_HUB = "hub"
 
-# What a dropped folder turned out to be (trainer.frontend.reconstruction).
+# What a dropped folder or file turned out to be (trainer.frontend.reconstruction).
 KIND_NONE = "none"
 KIND_COLMAP = "colmap"
 KIND_IMAGES = "images"
+KIND_VIDEO = "video"
+NEEDS_RECON_KINDS = (KIND_IMAGES, KIND_VIDEO)
 
 # COLMAP matcher choices offered by the panel (order == combo order).
 MATCHERS = ("exhaustive", "sequential", "vocab_tree")
+DEFAULT_VIDEO_MAX_FRAMES = 150
 
 # Notice severities.
 OK = "ok"
@@ -116,27 +119,34 @@ class DatasetInfo:
     path: str = ""
     kind: str = KIND_NONE
     images: int = 0
+    video_frames: int = 0
+    duration_s: float = 0.0
     width: int = 0
     height: int = 0
     points: int = 0
-    # Where an images -> COLMAP reconstruction was written, i.e. the derived training scene.
+    # Where an images/video -> COLMAP reconstruction was written, i.e. the derived training scene.
     scene_dir: str = ""
 
     @property
     def name(self) -> str:
-        """The leaf directory - how a user refers to a dataset ("kitchen")."""
+        """The leaf directory or video file - how a user refers to a dataset ("kitchen")."""
         return self.path.replace("\\", "/").rstrip("/").rpartition("/")[2] or self.path
 
     @property
     def kind_label(self) -> str:
         return {KIND_COLMAP: "COLMAP reconstruction",
-                KIND_IMAGES: "image folder"}.get(self.kind, "unrecognized folder")
+                KIND_IMAGES: "image folder",
+                KIND_VIDEO: "video file"}.get(self.kind, "unrecognized folder")
 
     def summary(self) -> str:
         """``148 images · 1920x1080 · 1.7M points`` - only what is known."""
         parts: list[str] = []
         if self.images:
             parts.append(f"{self.images:,} images")
+        elif self.video_frames:
+            parts.append(f"{self.video_frames:,} frames")
+            if self.duration_s > 0.0:
+                parts.append(f"{self.duration_s:.1f}s")
         if self.width and self.height:
             parts.append(f"{self.width}x{self.height}")
         if self.points:
@@ -323,6 +333,7 @@ class Snapshot:
     confirm: Confirm | None = None
     matcher: str = MATCHERS[0]
     recon_cuda: bool = True
+    video_max_frames: int = DEFAULT_VIDEO_MAX_FRAMES
     next_run_setup: bool = False
     log: tuple[str, ...] = ()
     # Panel disclosure as opt-in visibility: the toolkit cannot collapse a header programmatically.
@@ -434,7 +445,7 @@ class Snapshot:
     @property
     def can_reconstruct(self) -> bool:
         return (self.hub and not self.busy and self.confirm is None
-                and self.dataset.kind == KIND_IMAGES
+                and self.dataset.kind in NEEDS_RECON_KINDS
                 and self.dataset_state == DatasetState.READY
                 and self.tools_state == ToolsState.READY
                 and not self.dataset.scene_dir)
@@ -498,7 +509,7 @@ class Snapshot:
             return "drop"
         if self.can_reconstruct:
             return "reconstruct"
-        if self.dataset.kind == KIND_IMAGES and not self.dataset.scene_dir:
+        if self.dataset.kind in NEEDS_RECON_KINDS and not self.dataset.scene_dir:
             return "install_tools"
         if self.can_resume:
             return "resume"
@@ -516,10 +527,15 @@ class Snapshot:
             return self.confirm.title
         if self.activity.active:
             return ""
+        is_video = self.dataset.kind == KIND_VIDEO
         return {
-            "drop": "Drop a dataset folder onto the window to begin.",
-            "install_tools": "Images need COLMAP - install the reconstruction tools.",
-            "reconstruct": "Images found. Reconstruct them into a COLMAP scene.",
+            "drop": "Drop a dataset folder or video file onto the window to begin.",
+            "install_tools": ("Video needs COLMAP - install the reconstruction tools."
+                              if is_video
+                              else "Images need COLMAP - install the reconstruction tools."),
+            "reconstruct": ("Video loaded. Extract sharp frames and reconstruct to COLMAP."
+                            if is_video
+                            else "Images found. Reconstruct them into a COLMAP scene."),
             "train": "Dataset is ready. Start training.",
             "pause": "Training. Pause or stop it at any time.",
             "resume": f"Paused at iteration {self.stats.step:,}. Resume or stop.",
@@ -574,6 +590,11 @@ class Session:
             return self._snap.recon_cuda
 
     @property
+    def video_max_frames(self) -> int:
+        with self._lock:
+            return self._snap.video_max_frames
+
+    @property
     def scene_dir(self) -> str:
         with self._lock:
             return self._snap.dataset.scene_dir
@@ -614,6 +635,11 @@ class Session:
     def set_recon_cuda(self, enabled: bool) -> None:
         with self._lock:
             self._snap = replace(self._snap, recon_cuda=bool(enabled))
+
+    def set_video_max_frames(self, count: int) -> None:
+        with self._lock:
+            self._snap = replace(self._snap,
+                                 video_max_frames=max(8, min(1000, int(count))))
 
     def show_next_run_setup(self, shown: bool) -> None:
         with self._lock:

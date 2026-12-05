@@ -277,3 +277,27 @@ def test_reveal_folder_dispatches_per_platform(tmp_path, monkeypatch):
     monkeypatch.setattr(hub_module.shutil, "which", lambda _tool: None)
     with pytest.raises(OSError, match="xdg-open"):
         hub_module._reveal_folder(tmp_path)
+
+
+@pytest.mark.parametrize("selection", ["clip.mov", None, RuntimeError("unavailable")])
+def test_open_video_file_handles_platform_selection(selection, monkeypatch):
+    state, hub = hub_for_one_request(monkeypatch)
+
+    def choose(_filters):
+        assert threading.current_thread() is threading.main_thread()
+        if isinstance(selection, Exception):
+            raise selection
+        return selection
+
+    monkeypatch.setattr(platform, "open_file_dialog", choose)
+    loads = []
+    monkeypatch.setattr(hub, "_hub_dropped", loads.append)
+    state.request("browse_video")
+    hub._hub_choose_scene(None)
+    assert loads == (["clip.mov"] if selection == "clip.mov" else [])
+    notices = [n.text for n in state.snapshot().notices]
+    if isinstance(selection, Exception):
+        assert "Drop a video file" in notices[-1]
+    else:
+        assert not notices
+

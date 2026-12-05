@@ -1,16 +1,26 @@
 # Copyright (c) 2026 Electronic Arts Inc. All rights reserved.
 
-"""Turn a folder of images into a COLMAP dataset ``load_colmap`` can open: extract, match, map
-(glomap, else colmap) and undistort to pinhole. Source images are never modified."""
+"""Turn a folder of images or a video into a COLMAP dataset ``load_colmap`` can open:
+(sharp keyframe selection ->) extract, match, map (glomap, else colmap) and undistort to pinhole.
+Source files are never modified."""
 from __future__ import annotations
 
+import json
 import shutil
 import sqlite3
 import subprocess
 from collections.abc import Callable
+from dataclasses import asdict
 from pathlib import Path
 
 from trainer.data.colmap import _find_sparse_dir
+from trainer.data.video import (
+    MANIFEST_FILENAME,
+    SelectionConfig,
+    extract_keyframes,
+    is_video_file,
+    resolve_video_path,
+)
 from trainer.frontend.reconstruction.tools import ReconTools, gpu_flag
 
 ProgressCallable = Callable[[str], None]
@@ -28,13 +38,34 @@ def _has_images(d: Path) -> bool:
 
 
 def classify_dataset(path: str | Path) -> str:
-    """``"colmap"`` (a sparse model ``load_colmap`` can read), ``"images"``, or ``"unknown"``."""
+    """``"colmap"``, ``"images"``, ``"video"``, or ``"unknown"``."""
     p = Path(path)
+    if is_video_file(p):
+        return "video"
     if not p.is_dir():
         return "unknown"
     if _find_sparse_dir(p)[0] is not None:
         return "colmap"
-    return "images" if _has_images(p) or _has_images(p / "images") else "unknown"
+    if _has_images(p) or _has_images(p / "images"):
+        return "images"
+    return "video" if resolve_video_path(p) is not None else "unknown"
+
+
+def video_workspace_dir(video_path: str | Path) -> Path:
+    """Derived sibling directory holding ``frames/`` and ``reconstruction/`` for a video."""
+    p = Path(video_path)
+    stem_dir = p.with_suffix("") if p.suffix else p.parent / f"{p.name}_video"
+    if stem_dir.exists() and not stem_dir.is_dir():
+        stem_dir = p.parent / f"{p.stem}_video"
+    return stem_dir
+
+
+def default_reconstruction_dir(source: str | Path) -> Path:
+    """Default COLMAP output folder for an image directory or video source."""
+    video = resolve_video_path(source)
+    if video is not None:
+        return video_workspace_dir(video) / "reconstruction"
+    return Path(source) / "reconstruction"
 
 
 def _run(cmd: list[str], progress: ProgressCallable) -> int:
@@ -96,36 +127,93 @@ def _fresh(d: Path) -> Path:
 
 
 def _model_dir(sparse: Path) -> Path:
-    """Mappers write the model to ``<sparse>/0``; some write straight into it."""
-    zero = sparse / "0"
-    return zero if any(zero.glob("cameras.*")) else sparse
+    """Pick the largest reconstructed sub-model under ``sparse`` (or ``sparse`` itself)."""
+    submodels = [d for d in sorted(sparse.iterdir())
+                 if d.is_dir() and any(d.glob("cameras.*"))] if sparse.is_dir() else []
+    if not submodels:
+        return sparse
+    return max(
+        submodels,
+        key=lambda d: (sum(f.stat().st_size for f in d.glob("images.*")), d.name == "0"),
+    )
+
+
+def _video_cache_valid(video_path: Path, frames_dir: Path,
+                       config: SelectionConfig) -> bool:
+    manifest_path = frames_dir / MANIFEST_FILENAME
+    if not manifest_path.is_file():
+        return False
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        stat = video_path.resolve().stat()
+        src = manifest.get("source") or {}
+        return (src.get("size_bytes") == int(stat.st_size)
+                and src.get("mtime_ns") == int(stat.st_mtime_ns)
+                and manifest.get("config") == asdict(config))
+    except (OSError, ValueError, TypeError):
+        return False
 
 
 def reconstruct(tools: ReconTools, dataset_dir: str | Path, out_dir: str | Path,
                 matcher: str = "exhaustive",
+                *,
+                video_config: SelectionConfig | None = None,
                 progress: ProgressCallable = lambda _m: None) -> Path | None:
-    """images -> ``<out_dir>/sparse/0`` + ``<out_dir>/images``; None on failure.
-    Idempotent: an ``out_dir`` that already holds a sparse model is returned as is."""
+    """images or video -> ``<out_dir>/sparse/0`` + ``<out_dir>/images``; None on failure.
+    Idempotent: an ``out_dir`` that already holds a matching sparse model is returned as is."""
     out, dataset = Path(out_dir), Path(dataset_dir)
+    video = resolve_video_path(dataset)
+    cfg = video_config or SelectionConfig()
+    frames_dir = (out.parent / "frames") if video is not None else None
+
     if classify_dataset(out) == "colmap":
-        progress(f"[recon] {out} already reconstructed; skipping")
-        return out
+        if video is None or (frames_dir is not None and _video_cache_valid(video, frames_dir, cfg)):
+            progress(f"[recon] {out} already reconstructed; skipping")
+            return out
+
     colmap = tools.resolve("colmap")
     if colmap is None:
         progress("[recon] no colmap - press 'Set up recon tools' first")
         return None
 
-    images = dataset / "images" if (dataset / "images").is_dir() else dataset
+    progress("[stage] start")
+    feature_extra: list[str] = []
+    if video is not None:
+        assert frames_dir is not None
+        progress("[stage] frames")
+        progress(f"[recon] analyzing video {video.name} (max_frames={cfg.max_frames})")
+        try:
+            extraction = extract_keyframes(
+                video,
+                frames_dir,
+                cfg,
+                progress=lambda done, total: progress(f"[recon] video frames [{done}/{total}]"),
+            )
+        except Exception as exc:  # noqa: BLE001
+            progress(f"[recon] video frame extraction FAILED: {exc}")
+            return None
+        manifest = json.loads(extraction.manifest_path.read_text(encoding="utf-8"))
+        summary = manifest["summary"]
+        progress(
+            f"[recon] selected {summary['selected_count']}/{manifest['video']['total_frames']} "
+            f"sharp keyframes (discarded {summary['discarded_blurry_count']} blurry, "
+            f"{summary['discarded_redundant_count']} redundant)"
+        )
+        images = extraction.frames_dir
+        feature_extra = ["--ImageReader.single_camera", "1"]
+    else:
+        images = dataset / "images" if (dataset / "images").is_dir() else dataset
+
     work = _fresh(out / "_recon_work")
     database, sparse = work / "database.db", work / "sparse"
     sparse.mkdir()
-    progress("[stage] start")
     progress(f"[recon] images={images} out={out} matcher={matcher}; {tools.summary()}")
 
     progress("[stage] features")
     if not _run_on_gpu_else_cpu(colmap, "feature_extractor",
                                 ["--database_path", str(database),
-                                 "--image_path", str(images)],
+                                 "--image_path", str(images),
+                                 *feature_extra],
                                 tools.recon_cuda, progress):
         progress("[recon] feature extraction FAILED")
         return None

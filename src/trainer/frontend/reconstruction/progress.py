@@ -38,7 +38,8 @@ SETUP_STAGES: tuple[Stage, ...] = (
 
 RECON_STAGES: tuple[Stage, ...] = (
     Stage("start", "starting", 0.0, 0.02),
-    Stage("features", "extracting features", 0.02, 0.30),
+    Stage("frames", "selecting sharp frames", 0.02, 0.14),
+    Stage("features", "extracting features", 0.14, 0.30),
     Stage("matching", "matching images", 0.30, 0.55),
     Stage("mapping", "mapping (SfM)", 0.55, 0.85),
     Stage("undistort", "undistorting", 0.85, 0.93),

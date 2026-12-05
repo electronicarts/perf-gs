@@ -893,10 +893,12 @@ class Viewer:
     def _panel_actions(self) -> Actions:
         return Actions(
             browse=lambda: self.state.request("browse"),
+            browse_video=lambda: self.state.request("browse_video"),
             install_tools=lambda: self.state.request("install_tools"),
             reconstruct=lambda: self.state.request("reconstruct"),
             select_matcher=self.state.set_matcher_index,
             set_recon_cuda=self.state.set_recon_cuda,
+            set_video_max_frames=self.state.set_video_max_frames,
             new_dataset=lambda: self.state.request("new_dataset"),
             configure_next_run=lambda: self.state.request("configure_next_run"),
             back_to_result=lambda: self.state.request("back_to_result"),

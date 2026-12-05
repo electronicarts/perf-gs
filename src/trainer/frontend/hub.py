@@ -15,11 +15,18 @@ from typing import TYPE_CHECKING, Any
 
 from trainer.backend.render import stbn_table
 from trainer.data.colmap import ColmapDataset, _find_sparse_dir, load_colmap
+from trainer.data.video import (
+    VIDEO_DIALOG_GLOB,
+    VIDEO_EXTENSIONS,
+    SelectionConfig,
+    probe_video,
+    resolve_video_path,
+)
 from trainer.frontend.profiling.profiler import apply_profile_session_overrides
 from trainer.frontend.reporting.error_log import report_exception
 from trainer.frontend.scene import holdout_split, split_camera_sets
 from trainer.frontend.viewer.session import (
-    Confirm, DatasetInfo, ERROR, KIND_COLMAP, KIND_IMAGES, OK,
+    Confirm, DatasetInfo, ERROR, KIND_COLMAP, KIND_IMAGES, KIND_VIDEO, OK,
     Session, ToolsState, WARN, format_duration,
 )
 from trainer.frontend.viewer.viewer_control import ViewerSession
@@ -66,6 +73,22 @@ def _choose_folder_dialog(platform) -> Path | None:
     return _call_platform_dialog(platform.choose_folder_dialog, (
         ["zenity", "--file-selection", "--directory", "--title=Open dataset folder"],
         ["kdialog", "--getexistingdirectory", str(Path.home()), "--title", "Open dataset folder"],
+    ))
+
+
+def _open_video_dialog(platform) -> Path | None:
+    filters = [
+        platform.FileDialogFilter("Video files", VIDEO_DIALOG_GLOB),
+        platform.FileDialogFilter("All files", "*.*"),
+    ]
+    zenity_glob = " ".join(f"*{ext}" for ext in sorted(VIDEO_EXTENSIONS))
+    return _call_platform_dialog(lambda: platform.open_file_dialog(filters), (
+        ["zenity", "--file-selection",
+         f"--file-filter=Video files | {zenity_glob}",
+         "--file-filter=All files | *",
+         "--title=Open video file"],
+        ["kdialog", "--getopenfilename", str(Path.home()),
+         f"{zenity_glob} | Video files", "--title", "Open video file"],
     ))
 
 
@@ -159,6 +182,7 @@ class TrainingHub:
 
         state = self.app._viewer.state
         state.set_recon_cuda(self.app.args.recon_cuda)
+        state.set_video_max_frames(getattr(self.app.args, "video_max_frames", 150))
         tools = ReconTools(colmap_bin=self.app.args.colmap_bin,
                            glomap_bin=self.app.args.glomap_bin,
                            recon_cuda=self.app.args.recon_cuda)
@@ -237,6 +261,16 @@ class TrainingHub:
                 else:
                     if folder:
                         self._hub_dropped(str(folder))
+            elif command == "browse_video":
+                from slangpy import platform
+                call_ui = self.app._viewer.call_on_main_thread
+                try:
+                    video_file = call_ui(lambda: _open_video_dialog(platform))
+                except (AttributeError, OSError, RuntimeError):
+                    state.notify("File picker unavailable. Drop a video file onto the window.", WARN)
+                else:
+                    if video_file:
+                        self._hub_dropped(str(video_file))
             elif command == "load_dropped":
                 self._hub_load_pending_drop()
             elif command in ("train", "restart"):
@@ -289,8 +323,27 @@ class TrainingHub:
             state.dataset_ready(DatasetInfo(path=path, kind=kind))
             state.notify("Image folder loaded - reconstruct it to train", OK)
             return
-        state.dataset_failed("No images and no sparse model here. A dataset is a "
-                             "folder of images, or one with sparse/ + images/.")
+        if kind == KIND_VIDEO:
+            video = resolve_video_path(path)
+            try:
+                info = probe_video(video) if video is not None else None
+            except ValueError as exc:
+                state.dataset_failed(str(exc))
+                state.notify("Could not read video file", ERROR)
+                return
+            assert info is not None
+            state.dataset_ready(DatasetInfo(
+                path=str(info.path),
+                kind=kind,
+                video_frames=info.frame_count,
+                duration_s=info.duration_s,
+                width=info.width,
+                height=info.height,
+            ))
+            state.notify("Video loaded - extract sharp frames & reconstruct", OK)
+            return
+        state.dataset_failed("No video, images, or sparse model here. Select a video "
+                             "file, a folder of images, or one with sparse/ + images/.")
         state.notify("Could not load dataset", ERROR)
 
     def _hub_request_training(self, *, restart: bool = False) -> "str | None":
@@ -564,26 +617,30 @@ class TrainingHub:
                   else "tool setup failed - see the log above")
 
     def _hub_reconstruct(self, tools) -> None:
-        """Run images -> COLMAP for the dropped dataset, with a determinate bar."""
-        from trainer.frontend.reconstruction import reconstruct
+        """Run (video -> sharp frames ->) images -> COLMAP for the loaded dataset."""
+        from trainer.frontend.reconstruction import default_reconstruction_dir, reconstruct
         from trainer.frontend.reconstruction.progress import reconstruction_parser
 
         state = self.app._viewer.state
-        source = state.dataset_path
+        snap = state.snapshot()
+        source = snap.dataset.path
         if not source:
             state.notify("No dataset to reconstruct", WARN)
             return
         self._scene_cache = None
         state.dataset_reconstructing()
-        out = Path(source) / "reconstruction"
+        out = default_reconstruction_dir(source)
+        video_cfg = (SelectionConfig(max_frames=snap.video_max_frames)
+                     if snap.dataset.kind == KIND_VIDEO else None)
         result = reconstruct(tools, source, out, matcher=state.matcher,
+                             video_config=video_cfg,
                              progress=_progress_relay(state, reconstruction_parser()))
         if result is None:
             state.dataset_failed("Reconstruction failed - see diagnostics for the "
                                  "COLMAP output.")
             state.notify("Reconstruction failed", ERROR)
             return
-        state.dataset_detected(KIND_IMAGES, scene_dir=str(result))
+        state.dataset_detected(snap.dataset.kind, scene_dir=str(result))
         state.notify("Reconstruction complete", OK)
         state.log("reconstruction complete")
         self._hub_preview_scene(str(result))

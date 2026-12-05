@@ -14,6 +14,7 @@ from _ui_testkit import Recorder, RecordingPanel
 from trainer.frontend.settings import SETTINGS, TrainingSetup
 from trainer.frontend.viewer.session import (
     KIND_IMAGES,
+    KIND_VIDEO,
     LOSS_HISTORY,
     MODE_HUB,
     OK,
@@ -53,10 +54,11 @@ def _actions(recorder: Recorder) -> Actions:
     names = ("install_tools", "reconstruct", "new_dataset", "configure_next_run", "back_to_result",
              "start_training", "restart_training", "pause", "resume", "stop",
              "export", "confirm", "confirm_alt", "cancel",
-             "clear_log", "browse", "reveal_export")
+             "clear_log", "browse", "browse_video", "reveal_export")
     kwargs = {name: recorder.action(name) for name in names}
     kwargs["select_matcher"] = recorder.action("select_matcher")
     kwargs["set_recon_cuda"] = recorder.action("set_recon_cuda")
+    kwargs["set_video_max_frames"] = recorder.action("set_video_max_frames")
     kwargs["toggle_log"] = recorder.action("toggle_log")
     return Actions(**kwargs)
 
@@ -108,10 +110,13 @@ def trained(session: Session) -> None:
 # --------------------------------------------------------------------------
 
 def test_the_empty_state_is_a_drop_target_and_says_what_is_accepted() -> None:
-    panel, _, _ = build(_session(), "dataset")
+    panel, _, recorder = build(_session(), "dataset")
     screen = panel.screen()
     assert "Open dataset folder..." in screen
-    assert "drop a COLMAP scene or a folder of photos" in screen
+    assert "Open video file..." in screen
+    assert "drop a COLMAP scene, a folder of photos, or a video file" in screen
+    panel.find("Open video file...").click()
+    assert recorder.names == ["browse_video"]
 
 
 def test_the_header_names_the_state() -> None:
@@ -122,7 +127,7 @@ def test_the_header_names_the_state() -> None:
 
 def test_nothing_actionable_is_offered_before_a_dataset_exists() -> None:
     panel, _, _ = build(_session())
-    assert panel.visible_buttons() == ["Open dataset folder..."]
+    assert panel.visible_buttons() == ["Open dataset folder...", "Open video file..."]
 
 
 # --------------------------------------------------------------------------
@@ -207,6 +212,22 @@ def test_the_reconstruct_button_fires_its_action() -> None:
     view.sample()
     button = panel.find("Reconstruct to COLMAP")
     assert button.enabled
+    button.click()
+    assert recorder.names == ["reconstruct"]
+
+
+def test_video_dataset_exposes_frame_budget_and_extract_action() -> None:
+    session = _session()
+    panel, view, recorder = build(session, "dataset")
+    session.dataset_ready(DatasetInfo(path="D:/data/walkthrough.mov", kind=KIND_VIDEO,
+                                      video_frames=776, duration_s=25.9,
+                                      width=1080, height=1920))
+    session.tools(ToolsState.READY)
+    view.sample()
+    screen = panel.screen()
+    assert "video file" in screen and "776 frames · 25.9s · 1080x1920" in screen
+    button = panel.find("Extract & reconstruct to COLMAP")
+    assert button.shown and button.enabled
     button.click()
     assert recorder.names == ["reconstruct"]
 
@@ -371,7 +392,8 @@ def test_finished_model_can_retrain_directly_or_open_settings():
     assert "30,000 iterations · 1m 34s" in panel.screen() and "7.82M splats" in panel.screen()
     restart = "Discard model and train again"
     assert set(panel.visible_buttons()) == {
-        "Export PLY...", restart, "Change settings...", "Open another dataset...",
+        "Export PLY...", restart, "Change settings...",
+        "Open another dataset...", "Open video file...",
     }
     assert "Advanced training settings" not in panel.screen()
     assert "original point cloud" in panel.screen()

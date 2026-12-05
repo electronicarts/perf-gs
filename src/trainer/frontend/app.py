@@ -166,6 +166,8 @@ class TrainingApplication:
 
     def _prepare_scene(self, scene_dir, prepared=None) -> None:
         """Load the scene and resolve what depends on it; not the device, pipeline or viewer."""
+        if prepared is None:
+            scene_dir = self._ensure_colmap_scene(scene_dir)
         self.args.scene = str(scene_dir)
         self.scene_context = scene = load_scene_context(self.args, prepared)
         validate_training_config(self.args, n_cams=scene.camera_count,
@@ -183,6 +185,45 @@ class TrainingApplication:
             self._write_resolved_config()
             print("[auto-lens] " + json.dumps(dict(beta=strength, fit_contrasts=count,
                                                   total_wall_s=time.perf_counter() - start)), flush=True)
+
+    def _ensure_colmap_scene(self, scene_dir: str | Path) -> str:
+        """If ``scene_dir`` is a video file (or single-video folder), extract sharp frames and reconstruct."""
+        from trainer.data.video import SelectionConfig, resolve_video_path
+
+        video = resolve_video_path(scene_dir)
+        if video is None:
+            return str(scene_dir)
+
+        from trainer.frontend.reconstruction import (
+            ReconTools,
+            default_reconstruction_dir,
+            reconstruct,
+        )
+
+        tools = ReconTools(
+            colmap_bin=getattr(self.args, "colmap_bin", None),
+            glomap_bin=getattr(self.args, "glomap_bin", None),
+            recon_cuda=bool(getattr(self.args, "recon_cuda", True)),
+        )
+        if not tools.is_ready() and not tools.setup(progress=lambda msg: print(msg, flush=True)):
+            raise RuntimeError(
+                "COLMAP is required to reconstruct a video scene. "
+                "Install colmap or run with --hub to set up reconstruction tools."
+            )
+        out = default_reconstruction_dir(video)
+        video_cfg = SelectionConfig(max_frames=int(getattr(self.args, "video_max_frames", 150)))
+        matcher = str(getattr(self.args, "recon_matcher", "exhaustive"))
+        result = reconstruct(
+            tools,
+            video,
+            out,
+            matcher=matcher,
+            video_config=video_cfg,
+            progress=lambda msg: print(msg, flush=True),
+        )
+        if result is None:
+            raise RuntimeError(f"COLMAP reconstruction failed for video: {video}")
+        return str(result)
 
     def start_training(self) -> None:
         self.prepare_training_context()

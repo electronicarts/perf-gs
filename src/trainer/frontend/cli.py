@@ -54,7 +54,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = _TrainerParser()
-    parser.add_argument("--scene", help="scene folder to train or open in the hub")
+    parser.add_argument("--scene", help="COLMAP scene folder, photo folder, or video file to train or open in the hub")
     _shared(parser, PRESET)
     _shared(parser, "iters")
     _shared(parser, "lr_recipe")
@@ -264,6 +264,12 @@ def build_parser() -> argparse.ArgumentParser:
                          "SIFT extraction/matching and bundle adjustment on the GPU. "
                          "Pass --no-recon-cuda for the CPU-only zips. The two "
                          "variants install side by side, so switching re-downloads.")
+    parser.add_argument("--recon-matcher", type=str, default="exhaustive",
+                        choices=["exhaustive", "sequential", "vocab_tree"],
+                        help="COLMAP feature matcher when reconstructing raw photos or videos.")
+    parser.add_argument("--video-max-frames", type=int, default=150,
+                        help="Upper keyframe budget when extracting sharp frames from a video "
+                             "(default: 150).")
     _shared(parser, "stream_every")
     parser.add_argument("--vram-budget-gib", type=float, default=0.0,
                     help="GPU memory this process may use, in GiB. 0 (default) = "

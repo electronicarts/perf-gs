@@ -16,6 +16,7 @@ from trainer.frontend.viewer.session import (
     ERROR,
     KIND_COLMAP,
     KIND_IMAGES,
+    KIND_VIDEO,
     MODE_HUB,
     MODE_TRAIN,
     OK,
@@ -153,6 +154,21 @@ def test_images_need_reconstruction_before_they_can_train() -> None:
     snap = session.snapshot()
     assert snap.can_reconstruct and snap.primary_action == "reconstruct"
     assert "Reconstruct" in snap.next_step()
+
+
+def test_video_needs_sharp_frame_extraction_and_reconstruction() -> None:
+    session = hub()
+    session.dataset_ready(DatasetInfo(path="D:/data/walkthrough.mov", kind=KIND_VIDEO,
+                                      video_frames=776, duration_s=25.9,
+                                      width=1080, height=1920))
+    snap = session.snapshot()
+    assert snap.dataset.kind_label == "video file"
+    assert snap.dataset.summary() == "776 frames · 25.9s · 1080x1920"
+    assert snap.primary_action == "install_tools"
+    session.tools(ToolsState.READY)
+    snap = session.snapshot()
+    assert snap.can_reconstruct and snap.primary_action == "reconstruct"
+    assert "Extract sharp frames" in snap.next_step()
 
 
 def test_reconstruction_is_a_dataset_state_with_progress() -> None:

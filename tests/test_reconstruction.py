@@ -177,6 +177,15 @@ def test_a_folder_of_images_is_images_and_a_sparse_model_is_colmap(tmp_path) -> 
     assert pl.classify_dataset(tmp_path) == "colmap"
 
 
+def test_a_video_file_or_single_video_folder_is_classified_as_video(tmp_path) -> None:
+    vid = tmp_path / "walkthrough.MOV"
+    vid.write_bytes(b"fake")
+    assert pl.classify_dataset(vid) == "video"
+    assert pl.classify_dataset(tmp_path) == "video"
+    assert pl.default_reconstruction_dir(vid) == tmp_path / "walkthrough" / "reconstruction"
+    assert pl.default_reconstruction_dir(tmp_path) == tmp_path / "walkthrough" / "reconstruction"
+
+
 # --------------------------------------------------------------------------
 # the pipeline: which commands run, in which order
 # --------------------------------------------------------------------------

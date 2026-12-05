@@ -23,9 +23,10 @@ from trainer.frontend.settings import (
     group_settings,
 )
 from trainer.frontend.viewer.session import (
-    KIND_IMAGES,
     KIND_NONE,
+    KIND_VIDEO,
     MATCHERS,
+    NEEDS_RECON_KINDS,
     DatasetState,
     ToolsState,
     TrainingState,
@@ -63,10 +64,12 @@ class Actions:
 
     # dataset
     browse: Callable[[], None] | None = None
+    browse_video: Callable[[], None] | None = None
     install_tools: Callable[[], None] = lambda: None
     reconstruct: Callable[[], None] = lambda: None
     select_matcher: Callable[[int], None] = lambda _i: None
     set_recon_cuda: Callable[[bool], None] = lambda _v: None
+    set_video_max_frames: Callable[[int], None] = lambda _v: None
     new_dataset: Callable[[], None] = lambda: None
     configure_next_run: Callable[[], None] = lambda: None
     back_to_result: Callable[[], None] = lambda: None
@@ -143,11 +146,18 @@ def _dataset_empty(panel: Panel, view: View, actions: Actions) -> None:
     def empty() -> bool:
         return view.dataset_state == DatasetState.EMPTY
 
+    def can_pick() -> bool:
+        return empty() or (view.dataset_state == DatasetState.READY
+                           and not view.has_result and not view.training_live)
+
     if actions.browse is not None:
         panel.button("Open dataset folder...", actions.browse, enabled=lambda: view.can_drop,
-                     visible=lambda: empty() or (view.dataset_state == DatasetState.READY
-                                                 and not view.has_result and not view.training_live))
-    note(panel, "You can also drop a COLMAP scene or a folder of photos here.", lines=2, visible=empty)
+                     visible=can_pick)
+    if actions.browse_video is not None:
+        panel.button("Open video file...", actions.browse_video, enabled=lambda: view.can_drop,
+                     visible=can_pick)
+    note(panel, "You can also drop a COLMAP scene, a folder of photos, or a video file here.",
+         lines=2, visible=empty)
 
 
 def _dataset_working(panel: Panel, view: View) -> None:
@@ -169,15 +179,22 @@ def _dataset_details(panel: Panel, view: View) -> None:
     # Name the derived scene, so "148 images" and the trained scene agree.
     path_row(panel, "  reconstructed scene", lambda: view.dataset.scene_dir,
              visible=lambda: bool(view.dataset.scene_dir)
-             and view.dataset.kind == KIND_IMAGES)
+             and view.dataset.kind in NEEDS_RECON_KINDS)
 
 
 def _reconstruction_controls(panel: Panel, view: View, actions: Actions) -> None:
     def needs_recon() -> bool:
-        return (view.dataset_state == DatasetState.READY and view.dataset.kind == KIND_IMAGES
+        return (view.dataset_state == DatasetState.READY
+                and view.dataset.kind in NEEDS_RECON_KINDS
                 and not view.dataset.scene_dir)
 
+    def needs_video_recon() -> bool:
+        return needs_recon() and view.dataset.kind == KIND_VIDEO
+
     metric(panel, "  tools", lambda: str(view.tools_state), visible=needs_recon)
+    panel.drag_int("  max sharp frames", lambda: int(view.video_max_frames),
+                   actions.set_video_max_frames, minimum=8, maximum=1000, speed=1.0,
+                   enabled=lambda: not view.busy, visible=needs_video_recon)
     panel.combo("  feature matcher", list(MATCHERS),
                 lambda: MATCHERS.index(view.matcher) if view.matcher in MATCHERS else 0,
                 actions.select_matcher,
@@ -189,7 +206,10 @@ def _reconstruction_controls(panel: Panel, view: View, actions: Actions) -> None
                  enabled=lambda: view.can_install_tools,
                  visible=lambda: needs_recon()
                  and view.tools_state != ToolsState.READY)
-    panel.button("Reconstruct to COLMAP", actions.reconstruct,
+    panel.button(lambda: ("Extract & reconstruct to COLMAP"
+                          if view.dataset.kind == KIND_VIDEO
+                          else "Reconstruct to COLMAP"),
+                 actions.reconstruct,
                  enabled=lambda: view.can_reconstruct, visible=needs_recon)
 
 
@@ -202,6 +222,9 @@ def _dataset_error(panel: Panel, view: View, actions: Actions) -> None:
     path_row(panel, "  folder", lambda: view.dataset.path, visible=failed)
     if actions.browse is not None:
         panel.button("Try another folder", actions.browse,
+                     enabled=lambda: view.can_drop, visible=failed)
+    if actions.browse_video is not None:
+        panel.button("Try a video file...", actions.browse_video,
                      enabled=lambda: view.can_drop, visible=failed)
 
 
@@ -355,6 +378,9 @@ def result_section(panel: Panel, view: View, actions: Actions) -> None:
                  enabled=lambda: view.can_restart_training, visible=finished)
     panel.button("Open another dataset...", actions.new_dataset, enabled=lambda: view.can_drop,
                  visible=finished)
+    if actions.browse_video is not None:
+        panel.button("Open video file...", actions.browse_video, enabled=lambda: view.can_drop,
+                     visible=finished)
     inline_error(panel, lambda: view.result_error, title="Export failed")
 
 

@@ -337,12 +337,12 @@ class _CameraRig:
         if fovy is not None:
             self.fovy = fovy
         self.index = index
-        self.exact = (target if tuple(target.image_size) == self._render_size
-                      else None)
+        # The projection is already in normalized clip coordinates. Resizing
+        # the raster preserves the source framing and principal point.
+        self.exact = Camera(target.view_matrix, target.proj_matrix, self._render_size)
         self._on_change()
         print(f"[Viewer] snapped to {self.set_label} cam {index + 1}/{len(self.cameras)} "
-              f"({name}), exact_proj={self.exact is not None}, "
-              f"fovy={self.fovy:.1f} deg")
+              f"({name}), fovy={self.fovy:.1f} deg")
 
     def step(self, delta: int) -> None:
         if not self.cameras:
@@ -694,6 +694,10 @@ class Viewer:
     def is_alive(self) -> bool:
         return self._started.is_set() and not self._exited.is_set()
 
+    @property
+    def shutdown_event(self) -> threading.Event:
+        return self._stop_event
+
     def has_exited(self) -> bool:
         return self._exited.is_set()
 
@@ -809,6 +813,7 @@ class Viewer:
             install_tools=lambda: self.state.request("install_tools"),
             reconstruct=lambda: self.state.request("reconstruct"),
             select_matcher=self.state.set_matcher_index,
+            select_mapper=self.state.set_mapper_index,
             set_recon_cuda=self.state.set_recon_cuda,
             new_dataset=lambda: self.state.request("new_dataset"),
             configure_next_run=lambda: self.state.request("configure_next_run"),
@@ -829,7 +834,7 @@ class Viewer:
 
     def _build_panel(self, view, keys: InputMap) -> Panel:
         panel = Panel(self.device, title="PERF-GS", anchor="left",
-                      thickness=430.0, min_thickness=380.0)
+                      thickness=520.0, min_thickness=380.0)
         actions = self._panel_actions()
         header(panel, view)
 

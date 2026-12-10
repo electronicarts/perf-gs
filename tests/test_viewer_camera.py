@@ -17,9 +17,11 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+from _gpu_testkit import require_or_skip_backend
+from trainer.backend.compute.device import create_device
 from trainer.data.dataset import Camera
 from trainer.frontend.scene import CameraSet
-from trainer.frontend.viewer.viewer import FlyCamera, _CameraRig
+from trainer.frontend.viewer.viewer import FlyCamera, Viewer, _CameraRig
 
 
 def _screen_response(roll_deg: float, dx: float, dy: float) -> tuple[float, float]:
@@ -102,6 +104,40 @@ def test_snapping_an_empty_scene_falls_back_to_free_fly() -> None:
     assert rig.index == -1
 
 
+@pytest.mark.gpu
+def test_point_cloud_preview_after_shader_reload() -> None:
+    try:
+        device = create_device(enable_hot_reload=True)
+    except Exception as exc:  # noqa: BLE001
+        require_or_skip_backend("vulkan", exc)
+
+    viewer = Viewer(
+        device, width=16, height=16, max_splats=8, max_sort_pairs=2048, sh_degree=1,
+    )
+    points = {
+        "means": np.array([[0, 0, 3]], dtype=np.float32),
+        "log_scales": np.zeros((1, 3), dtype=np.float32),
+        "rot_quats": np.array([[1, 0, 0, 0]], dtype=np.float32),
+        "opacities": np.array([0.1], dtype=np.float32),
+        "color_logits": np.zeros((1, 3), dtype=np.float32),
+    }
+    assert viewer.preview_points(points) == 1
+
+    reloads = []
+    device.register_shader_hot_reload_callback(reloads.append)
+    device.wait_for_idle()
+    device.reload_all_programs()
+    assert reloads
+    viewer._pipeline.on_hot_reload()
+    points["means"][0, 0] = 1.0
+    assert viewer.preview_points(points) == 1
+    primitives = viewer._pipeline.primitives
+    np.testing.assert_array_equal(primitives.read()["mean"], points["means"])
+    features = np.full((1, 9), 0.125, dtype=np.float32)
+    primitives.write_features_rest(features)
+    np.testing.assert_array_equal(primitives.read_features_rest(1), features)
+
+
 def test_switching_sets_lists_the_other_split_and_keeps_the_view() -> None:
     rig = _CameraRig(fovy=45.0, render_size=(960, 540))
     rig.set_camera_sets(_sets(eval_=("e1",), train=("t1", "t2")), snap=True)
@@ -133,3 +169,15 @@ def _sets(*, eval_=(), train=()) -> tuple[CameraSet, CameraSet]:
     def named(names):
         return tuple((name, _fake_camera(i)) for i, name in enumerate(names))
     return CameraSet("eval", named(eval_)), CameraSet("train", named(train))
+
+
+def test_snapped_camera_preserves_off_center_projection_at_viewer_resolution():
+    target = _fake_camera(0)
+    target.proj_matrix[0, 2] = 0.21
+    target.proj_matrix[1, 2] = -0.17
+    rig = _CameraRig(fovy=45.0, render_size=(960, 540))
+    rig.set_camera_sets((CameraSet("eval", (("a", target),)),), snap=True)
+
+    camera = rig.camera(960, 540, 16 / 9)
+    assert camera.image_size == (960, 540)
+    np.testing.assert_array_equal(camera.proj_matrix, target.proj_matrix)

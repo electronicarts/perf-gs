@@ -244,7 +244,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--glomap-bin", type=str, default=None,
                     help="Path to a glomap executable (global SfM mapper). Falls "
                          "back to $GLOMAP_PATH, the copy under .recon-tools/, then "
-                         "PATH; unresolved, mapping uses colmap's own mapper.")
+                         "PATH. Auto mode uses the built-in Slang mapper when GLOMAP is unavailable.")
     parser.add_argument("--colmap-bin", type=str, default=None,
                     help="Path to a colmap executable - the reconstruction "
                          "front-end. Falls back to $COLMAP_PATH, the copy under "
@@ -256,6 +256,12 @@ def build_parser() -> argparse.ArgumentParser:
                          "SIFT extraction/matching and bundle adjustment on the GPU. "
                          "Pass --no-recon-cuda for the CPU-only zips. The two "
                          "variants install side by side, so switching re-downloads.")
+    parser.add_argument("--recon-mapper", type=str, default="auto",
+                    choices=["auto", "slang", "glomap", "colmap"],
+                    help="SfM mapper for image-folder reconstruction: 'auto' uses "
+                         "glomap when installed else the built-in Slang GPU global "
+                         "mapper (falling back to colmap incremental if mapping fails); "
+                         "'slang', 'glomap', and 'colmap' select a specific mapper.")
     _shared(parser, "stream_every")
     parser.add_argument("--vram-budget-gib", type=float, default=0.0,
                     help="GPU memory this process may use, in GiB. 0 (default) = "

@@ -25,6 +25,7 @@ from trainer.frontend.settings import (
 from trainer.frontend.viewer.session import (
     KIND_IMAGES,
     KIND_NONE,
+    MAPPERS,
     MATCHERS,
     DatasetState,
     ToolsState,
@@ -66,6 +67,7 @@ class Actions:
     install_tools: Callable[[], None] = lambda: None
     reconstruct: Callable[[], None] = lambda: None
     select_matcher: Callable[[int], None] = lambda _i: None
+    select_mapper: Callable[[int], None] = lambda _i: None
     set_recon_cuda: Callable[[bool], None] = lambda _v: None
     new_dataset: Callable[[], None] = lambda: None
     configure_next_run: Callable[[], None] = lambda: None
@@ -169,6 +171,10 @@ def _reconstruction_controls(panel: Panel, view: View, actions: Actions) -> None
                 and not view.dataset.scene_dir)
 
     metric(panel, "  tools", lambda: str(view.tools_state), visible=needs_recon)
+    panel.combo("  SfM mapper", list(MAPPERS),
+                lambda: MAPPERS.index(view.mapper) if view.mapper in MAPPERS else 0,
+                actions.select_mapper,
+                enabled=lambda: not view.busy, visible=needs_recon)
     panel.combo("  feature matcher", list(MATCHERS),
                 lambda: MATCHERS.index(view.matcher) if view.matcher in MATCHERS else 0,
                 actions.select_matcher,
@@ -190,6 +196,8 @@ def _dataset_error(panel: Panel, view: View, actions: Actions) -> None:
 
     inline_error(panel, lambda: view.dataset_error if failed() else "",
                  title="Could not load dataset")
+    inline_error(panel, lambda: view.dataset_error if view.dataset_state == DatasetState.READY else "",
+                 title="Reconstruction")
     path_row(panel, "  folder", lambda: view.dataset.path, visible=failed)
     if actions.browse is not None:
         panel.button("Try another folder", actions.browse,
@@ -494,5 +502,5 @@ def diagnostics_section(panel: Panel, view: View, actions: Actions, *,
     with panel.section("DIAGNOSTICS", label=titled(
             "DIAGNOSTICS", lambda: f"{len(view.log)} lines")):
         panel.checkbox("  show log", show, actions.toggle_log)
-        panel.log(lambda: view.log[-lines:] if show() else (), lines=lines)
+        panel.log(lambda: view.log if show() else (), lines=lines)
         panel.button("Clear log", actions.clear_log, visible=show)

@@ -277,3 +277,27 @@ def test_reveal_folder_dispatches_per_platform(tmp_path, monkeypatch):
     monkeypatch.setattr(hub_module.shutil, "which", lambda _tool: None)
     with pytest.raises(OSError, match="xdg-open"):
         hub_module._reveal_folder(tmp_path)
+
+
+def test_reconstruction_io_failure_keeps_hub_retryable(tmp_path, monkeypatch):
+    from trainer.frontend import reconstruction
+    from trainer.frontend.viewer.session import KIND_IMAGES, ToolsState
+
+    state, hub = hub_for_one_request(monkeypatch)
+    state.dataset_ready(DatasetInfo(path=str(tmp_path), kind=KIND_IMAGES))
+    state.tools(ToolsState.READY)
+    hub.app.device = object()
+    hub.app.gpu_lock = threading.Lock()
+    hub.app._viewer.shutdown_event = threading.Event()
+
+    def fail(_tools, _source, _out, **kwargs):
+        assert kwargs["device"] is hub.app.device
+        assert kwargs["gpu_lock"] is hub.app.gpu_lock
+        assert kwargs["cancel_event"] is hub.app._viewer.shutdown_event
+        raise OSError("disk full")
+
+    monkeypatch.setattr(reconstruction, "reconstruct", fail)
+    hub._hub_reconstruct(object())
+    snap = state.snapshot()
+    assert snap.can_reconstruct
+    assert "Reconstruction failed" in snap.dataset_error

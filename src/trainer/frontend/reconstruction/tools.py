@@ -13,6 +13,10 @@ import urllib.request
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
+from threading import Event, Thread
+from time import monotonic
+
+from trainer.backend.sfm.cancellation import check_cancelled
 
 ProgressCallable = Callable[[str], None]
 
@@ -37,10 +41,14 @@ def _url(tool: str, cuda: bool) -> str:
     return (f"https://github.com/{_REPO[tool]}/releases/latest/download/{tool}-x64-windows-{_variant(cuda)}.zip")
 
 
+def _is_executable(path: Path) -> bool:
+    return path.is_file() and (_WINDOWS or os.access(path, os.X_OK))
+
+
 def _find_exe(tool: str, root: Path) -> Path | None:
     """Find the exe anywhere under ``root``, leaving it beside its DLLs."""
     name = f"{tool}.exe" if _WINDOWS else tool
-    return next((p for p in sorted(root.rglob(name)) if p.is_file()), None)
+    return next((p for p in sorted(root.rglob(name)) if _is_executable(p)), None)
 
 
 def _starts(exe: Path, progress: ProgressCallable) -> bool:
@@ -53,6 +61,9 @@ def _starts(exe: Path, progress: ProgressCallable) -> bool:
         return False
     if rc in _DLL_FAILURE:
         progress(f"[recon] {exe.name} cannot load its DLLs (exit {rc}) - no CUDA runtime?")
+        return False
+    if rc != 0:
+        progress(f"[recon] {exe.name} help failed (exit {rc})")
         return False
     return True
 
@@ -99,7 +110,7 @@ class ReconTools:
         """An explicit path, then ``$COLMAP_PATH``/``$GLOMAP_PATH``, then what we
         installed (preferred variant first), then PATH."""
         for cand in (self._override[tool], os.environ.get(f"{tool.upper()}_PATH")):
-            if cand and Path(cand).exists():
+            if cand and _is_executable(Path(cand)):
                 return str(cand)
         for cuda in (self.recon_cuda, not self.recon_cuda):
             exe = _find_exe(tool, self.dir / f"{tool}-{_variant(cuda)}")
@@ -111,23 +122,47 @@ class ReconTools:
         """colmap is the whole front-end; glomap only replaces its mapper."""
         return self.resolve("colmap") is not None
 
-    def setup(self, progress: ProgressCallable = _noop) -> bool:
-        for tool in ("colmap", "glomap"):
+    def setup(
+        self,
+        progress: ProgressCallable = _noop,
+        *,
+        require_glomap: bool = False,
+    ) -> bool:
+        wanted = ("colmap", "glomap") if require_glomap else ("colmap",)
+        for tool in wanted:
             progress(f"[stage] {tool}")
             found = self.resolve(tool)
             if found:
                 progress(f"[recon] {tool} already available: {found}")
             else:
                 self._install(tool, self.recon_cuda, progress)
-        progress("[stage] done")
-        ready = self.is_ready()
-        progress(f"[recon] tools READY - {self.summary()}" if ready else
-                 "[recon] SETUP FAILED: no colmap. Install it and pass --colmap-bin.")
+        if not require_glomap:
+            found_glomap = self.resolve("glomap")
+            if found_glomap:
+                progress(f"[recon] glomap already available: {found_glomap}")
+        missing = [tool for tool in wanted if self.resolve(tool) is None]
+        ready = not missing
+        if ready:
+            progress("[stage] done")
+            progress(f"[recon] tools READY - {self.summary('glomap' if require_glomap else 'auto')}")
+        else:
+            progress(f"[recon] SETUP FAILED: missing {', '.join(missing)}")
         return ready
 
-    def summary(self) -> str:
+    def summary(self, mapper: str | None = None) -> str:
+        colmap = self.resolve("colmap")
         glomap = self.resolve("glomap")
-        return (f"front-end: {self.resolve('colmap')}; "
+        if mapper == "slang":
+            return f"front-end: {colmap or 'database.db'}; mapper: slang (GPU global SfM)"
+        if mapper == "colmap":
+            return f"front-end: {colmap}; mapper: colmap incremental"
+        if mapper == "glomap":
+            m_desc = f"{glomap} (global SfM)" if glomap else "GLOMAP unavailable"
+            return f"front-end: {colmap}; mapper: {m_desc}"
+        if mapper == "auto":
+            m_desc = f"{glomap} (global SfM)" if glomap and colmap else "slang (GPU global SfM)"
+            return f"front-end: {colmap or 'database.db'}; mapper: {m_desc}"
+        return (f"front-end: {colmap}; "
                 f"mapper: {glomap + ' (global SfM)' if glomap else 'colmap incremental'}")
 
     def _install(self, tool: str, cuda: bool, progress: ProgressCallable) -> str | None:
@@ -157,12 +192,69 @@ class ReconTools:
         return None
 
 
-def gpu_flag(exe: str, verb: str) -> str | None:
+def _stop_process(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
     try:
-        help_text = subprocess.run([exe, verb, "--help"], capture_output=True,
-                                   text=True, timeout=180, errors="replace",
-                                   check=False)
+        proc.terminate()
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+    except ProcessLookupError:
+        proc.wait()
+
+
+def run_tool(
+    cmd: list[str], progress: ProgressCallable, cancel_event: Event | None = None,
+    *, timeout: float | None = None,
+) -> int:
+    """Relay output and stop the process even if it is not writing to the pipe."""
+    check_cancelled(cancel_event)
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, bufsize=1, errors="replace")
+    except OSError as exc:
+        progress(f"[recon] could not launch {cmd[0]}: {exc}")
+        return -1
+    with proc:
+        assert proc.stdout is not None
+        finished = Event()
+        timed_out = False
+        deadline = monotonic() + timeout if timeout is not None else None
+
+        def watch_process() -> None:
+            nonlocal timed_out
+            while not finished.wait(0.1):
+                timed_out = deadline is not None and monotonic() >= deadline
+                if timed_out or (cancel_event is not None and cancel_event.is_set()):
+                    _stop_process(proc)
+                    return
+
+        watcher = None
+        if cancel_event is not None or timeout is not None:
+            watcher = Thread(target=watch_process)
+            watcher.start()
+        try:
+            for line in proc.stdout:
+                progress(line.rstrip())
+            rc = proc.wait()
+        finally:
+            finished.set()
+            _stop_process(proc)
+            if watcher is not None:
+                watcher.join()
+        check_cancelled(cancel_event)
+        if timed_out:
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        return rc
+
+
+def gpu_flag(exe: str, verb: str, cancel_event: Event | None = None) -> str | None:
+    lines: list[str] = []
+    try:
+        run_tool([exe, verb, "--help"], lines.append, cancel_event, timeout=180)
     except (OSError, subprocess.SubprocessError):
         return None
-    match = re.search(r"--(\w+)\.use_gpu", (help_text.stdout or "") + (help_text.stderr or ""))
+    match = re.search(r"--(\w+)\.use_gpu", "\n".join(lines))
     return match.group(0) if match else None

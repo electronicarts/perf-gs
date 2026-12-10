@@ -67,28 +67,39 @@ class _TextBlock:
 
 
 class _LogBlock:
-    """A scrolling tail of log lines, wrapped, newest last."""
+    """A scrollable log box of wrapped lines whose height scales with the panel."""
 
-    def __init__(self, parent: spy.ui.Widget, getter: Getter, *, lines: int) -> None:
+    def __init__(self, parent: spy.ui.Widget, widget_id: str, getter: Getter, *,
+                 lines: int, height_getter: Callable[[], float], scale: float) -> None:
         self._getter = getter
-        self._rows = [spy.ui.Text(parent, "") for _ in range(max(1, lines))]
+        self._min_lines = max(1, lines)
+        self._height_getter = height_getter
+        self._scale = max(0.5, float(scale))
+        self._box = spy.ui.ListBox(
+            parent, widget_id, value=-1, items=[], height_in_items=self._min_lines,
+        )
+        self._box.visible = False
         self._cache: tuple[tuple[str, ...], float] | None = None
 
     def refresh(self, width: float) -> None:
+        panel_h = self._height_getter()
+        target_lines = max(self._min_lines, int((panel_h * 0.45) / (18.0 * self._scale)))
+        if self._box.height_in_items != target_lines:
+            self._box.height_in_items = target_lines
         raw = tuple(str(line) for line in (self._getter() or ()))
         if self._cache == (raw, width):
             return
         self._cache = (raw, width)
+        if not raw:
+            self._box.items = []
+            self._box.visible = False
+            return
         wrapped: list[str] = []
+        wrap_width = width * 0.62
         for line in raw:
-            wrapped.extend(textmod.wrap(line, width))
-        tail = wrapped[-len(self._rows):]
-        for i, row in enumerate(self._rows):
-            if i < len(tail):
-                row.text = tail[i]
-                row.visible = True
-            else:
-                row.visible = False
+            wrapped.extend(textmod.wrap(line, wrap_width))
+        self._box.items = wrapped
+        self._box.visible = True
 
 
 class Panel:
@@ -161,8 +172,15 @@ class Panel:
         spy.ui.Text(self._parent, "")
 
     def log(self, lines_getter: Getter, *, lines: int = 8) -> None:
-        """A tail of the last ``lines`` (wrapped) log lines from a sequence getter."""
-        block = _LogBlock(self._parent, lines_getter, lines=lines)
+        """A scrollable log block of wrapped lines from a sequence getter."""
+        block = _LogBlock(
+            self._parent,
+            self._widget_id(),
+            lines_getter,
+            lines=lines,
+            height_getter=lambda: float(self._root.size.y),
+            scale=self._dock.scale,
+        )
         self._bindings.append(block.refresh)
 
     def progress(self, fraction: Dynamic, *, caption: Dynamic | None = None,

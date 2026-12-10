@@ -87,6 +87,7 @@ def test_a_run_compiles_in_the_session_of_its_own_specialization() -> None:
         device = create_device(defines=shader_defines(launch))
     except Exception as exc:  # noqa: BLE001
         require_or_skip_backend("vulkan", exc)
+    assert not device.desc.enable_hot_reload
     sessions = SlangSessions(device)
     assert sessions.session_for(launch) is device.slang_session
 
@@ -127,7 +128,8 @@ def test_fixed_point_format_follows_device_atomic_int64_capability(monkeypatch) 
 
     opens: list[dict[str, str] | None] = []
 
-    def fake_open(_backend, _debug, _sdi, defines):
+    def fake_open(_backend, _debug, _sdi, defines, hot_reload):
+        assert not hot_reload
         opens.append(defines)
         return fake_device("Vulkan", set(), defines)
 

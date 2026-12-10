@@ -9,9 +9,11 @@ commands run in which order, and the glomap database trim.
 """
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import zipfile
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -26,6 +28,7 @@ def _fake_install(root: Path, tool: str = "colmap") -> Path:
     exe = root / "bin" / (f"{tool}.exe" if os.name == "nt" else tool)
     exe.parent.mkdir(parents=True, exist_ok=True)
     exe.write_text("")
+    exe.chmod(0o755)
     return exe
 
 
@@ -173,7 +176,7 @@ def test_a_folder_of_images_is_images_and_a_sparse_model_is_colmap(tmp_path) -> 
     sparse = tmp_path / "sparse" / "0"
     sparse.mkdir(parents=True)
     for name in ("cameras.txt", "images.txt", "points3D.txt"):
-        (sparse / name).write_text("")
+        (sparse / name).write_text("# sparse model\n")
     assert pl.classify_dataset(tmp_path) == "colmap"
 
 
@@ -181,29 +184,33 @@ def test_a_folder_of_images_is_images_and_a_sparse_model_is_colmap(tmp_path) -> 
 # the pipeline: which commands run, in which order
 # --------------------------------------------------------------------------
 
-def _recorded(monkeypatch, *, rcs: dict[str, int] | None = None) -> list[list[str]]:
+def _fake_feature_extraction(cmd: list[str]) -> None:
+    db_path = Path(cmd[cmd.index("--database_path") + 1])
+    with closing(sqlite3.connect(db_path)) as db:
+        db.execute("CREATE TABLE cameras (camera_id INTEGER PRIMARY KEY)")
+
+
+def _recorded(monkeypatch, write_sparse_scene, *, rcs: dict[str, int] | None = None) -> list[list[str]]:
     """Record every tool invocation; fake up the outputs each step is judged on."""
     calls: list[list[str]] = []
     rcs = rcs or {}
 
-    def fake_run(cmd: list[str], _progress) -> int:
+    def fake_run(cmd: list[str], _progress, _cancel_event) -> int:
         calls.append(cmd)
         verb = cmd[1]
         rc = rcs.get(verb, 0)
+        if rc == 0 and verb == "feature_extractor":
+            _fake_feature_extraction(cmd)
         if rc == 0 and verb == "mapper":
             model = Path(cmd[cmd.index("--output_path") + 1]) / "0"
-            model.mkdir(parents=True, exist_ok=True)
-            (model / "cameras.bin").write_bytes(b"")
+            write_sparse_scene(model)
         if rc == 0 and verb == "image_undistorter":
             out = Path(cmd[cmd.index("--output_path") + 1])
-            (out / "sparse").mkdir(parents=True, exist_ok=True)
-            (out / "sparse" / "cameras.bin").write_bytes(b"")
-            (out / "images").mkdir(parents=True, exist_ok=True)
-            (out / "images" / "a.jpg").write_bytes(b"")
+            write_sparse_scene(out / "sparse", out / "images")
         return rc
 
     monkeypatch.setattr(pl, "_run", fake_run)
-    monkeypatch.setattr(pl, "gpu_flag", lambda _exe, verb:
+    monkeypatch.setattr(pl, "gpu_flag", lambda _exe, verb, _cancel:
                         "--SiftExtraction.use_gpu" if "extractor" in verb
                         else "--SiftMatching.use_gpu")
     return calls
@@ -217,12 +224,12 @@ def _dataset(tmp_path) -> Path:
 
 
 def test_the_four_colmap_steps_run_in_order_and_produce_a_loadable_dataset(
-        tmp_path, monkeypatch) -> None:
-    calls = _recorded(monkeypatch)
+        tmp_path, monkeypatch, write_sparse_scene) -> None:
+    calls = _recorded(monkeypatch, write_sparse_scene)
     tools = ReconTools(colmap_bin=str(_fake_install(tmp_path / "c")),
                        tools_dir=tmp_path / "t")
     out = tmp_path / "out"
-    assert pl.reconstruct(tools, _dataset(tmp_path), out) == out
+    assert pl.reconstruct(tools, _dataset(tmp_path), out, mapper="colmap") == out
     assert [c[1] for c in calls] == ["feature_extractor", "exhaustive_matcher",
                                      "mapper", "image_undistorter"]
     assert pl.classify_dataset(out) == "colmap"
@@ -230,8 +237,8 @@ def test_the_four_colmap_steps_run_in_order_and_produce_a_loadable_dataset(
     assert not (out / "_recon_work").exists()      # the scratch dir is cleaned up
 
 
-def test_the_chosen_matcher_is_the_one_that_runs(tmp_path, monkeypatch) -> None:
-    calls = _recorded(monkeypatch)
+def test_the_chosen_matcher_is_the_one_that_runs(tmp_path, monkeypatch, write_sparse_scene) -> None:
+    calls = _recorded(monkeypatch, write_sparse_scene)
     tools = ReconTools(colmap_bin=str(_fake_install(tmp_path / "c")),
                        tools_dir=tmp_path / "t")
     pl.reconstruct(tools, _dataset(tmp_path), tmp_path / "out", matcher="sequential")
@@ -239,8 +246,8 @@ def test_the_chosen_matcher_is_the_one_that_runs(tmp_path, monkeypatch) -> None:
 
 
 def test_the_gpu_is_asked_for_first_and_the_cpu_is_the_fallback(tmp_path,
-                                                                monkeypatch) -> None:
-    calls = _recorded(monkeypatch, rcs={"feature_extractor": 1})
+                                                                monkeypatch, write_sparse_scene) -> None:
+    calls = _recorded(monkeypatch, write_sparse_scene, rcs={"feature_extractor": 1})
     tools = ReconTools(colmap_bin=str(_fake_install(tmp_path / "c")),
                        tools_dir=tmp_path / "t")
     assert pl.reconstruct(tools, _dataset(tmp_path), tmp_path / "out") is None
@@ -249,8 +256,8 @@ def test_the_gpu_is_asked_for_first_and_the_cpu_is_the_fallback(tmp_path,
     assert all(c[-2] == "--SiftExtraction.use_gpu" for c in extractions)
 
 
-def test_a_cpu_only_run_never_asks_for_the_gpu(tmp_path, monkeypatch) -> None:
-    calls = _recorded(monkeypatch)
+def test_a_cpu_only_run_never_asks_for_the_gpu(tmp_path, monkeypatch, write_sparse_scene) -> None:
+    calls = _recorded(monkeypatch, write_sparse_scene)
     tools = ReconTools(colmap_bin=str(_fake_install(tmp_path / "c")),
                        recon_cuda=False, tools_dir=tmp_path / "t")
     pl.reconstruct(tools, _dataset(tmp_path), tmp_path / "out")
@@ -258,11 +265,11 @@ def test_a_cpu_only_run_never_asks_for_the_gpu(tmp_path, monkeypatch) -> None:
 
 
 def test_a_build_without_a_use_gpu_option_runs_the_verb_bare(tmp_path,
-                                                             monkeypatch) -> None:
+                                                             monkeypatch, write_sparse_scene) -> None:
     """An unknown option makes colmap exit non-zero, so a build that does not
     advertise use_gpu is called without it rather than guessed at."""
-    calls = _recorded(monkeypatch)
-    monkeypatch.setattr(pl, "gpu_flag", lambda _exe, _verb: None)
+    calls = _recorded(monkeypatch, write_sparse_scene)
+    monkeypatch.setattr(pl, "gpu_flag", lambda _exe, _verb, _cancel: None)
     tools = ReconTools(colmap_bin=str(_fake_install(tmp_path / "c")),
                        tools_dir=tmp_path / "t")
     pl.reconstruct(tools, _dataset(tmp_path), tmp_path / "out")
@@ -272,8 +279,8 @@ def test_a_build_without_a_use_gpu_option_runs_the_verb_bare(tmp_path,
 
 
 def test_glomap_maps_when_present_and_colmap_takes_over_when_it_fails(
-        tmp_path, monkeypatch) -> None:
-    calls = _recorded(monkeypatch, rcs={"mapper": 0})
+        tmp_path, monkeypatch, write_sparse_scene) -> None:
+    calls = _recorded(monkeypatch, write_sparse_scene, rcs={"mapper": 0})
     glomap = _fake_install(tmp_path / "g", "glomap")
     tools = ReconTools(colmap_bin=str(_fake_install(tmp_path / "c")),
                        glomap_bin=str(glomap), tools_dir=tmp_path / "t")
@@ -282,40 +289,90 @@ def test_glomap_maps_when_present_and_colmap_takes_over_when_it_fails(
     assert mappers == [str(glomap)]                     # glomap only
 
     calls.clear()
-    monkeypatch.setattr(pl, "_run", _failing_glomap_mapper(calls, tmp_path))
+    monkeypatch.setattr(pl, "_run", _failing_glomap_mapper(calls, write_sparse_scene))
     pl.reconstruct(tools, _dataset(tmp_path), tmp_path / "out2")
     mappers = [c[0] for c in calls if c[1] == "mapper"]
     assert len(mappers) == 2 and mappers[1].endswith(("colmap", "colmap.exe"))
 
 
-def _failing_glomap_mapper(calls: list[list[str]], _tmp_path):
-    def fake_run(cmd: list[str], _progress) -> int:
+def _failing_glomap_mapper(calls: list[list[str]], write_sparse_scene):
+    def fake_run(cmd: list[str], _progress, _cancel_event) -> int:
         calls.append(cmd)
+        if cmd[1] == "feature_extractor":
+            _fake_feature_extraction(cmd)
         if cmd[1] == "mapper" and "glomap" in cmd[0]:
             return 1
         if cmd[1] == "mapper":
             model = Path(cmd[cmd.index("--output_path") + 1]) / "0"
-            model.mkdir(parents=True, exist_ok=True)
-            (model / "cameras.bin").write_bytes(b"")
+            write_sparse_scene(model)
         if cmd[1] == "image_undistorter":
             out = Path(cmd[cmd.index("--output_path") + 1])
-            (out / "sparse").mkdir(parents=True, exist_ok=True)
-            (out / "sparse" / "cameras.bin").write_bytes(b"")
-            (out / "images").mkdir(parents=True, exist_ok=True)
+            write_sparse_scene(out / "sparse", out / "images")
         return 0
     return fake_run
 
 
-def test_an_already_reconstructed_output_is_not_redone(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(pl, "_run", lambda *_a: pytest.fail("re-ran"))
+def test_only_an_identical_request_can_reuse_a_published_reconstruction(
+    tmp_path, monkeypatch, write_sparse_scene,
+) -> None:
+    calls = _recorded(monkeypatch, write_sparse_scene)
     out = tmp_path / "out"
-    sparse = out / "sparse" / "0"
-    sparse.mkdir(parents=True)
-    for name in ("cameras.txt", "images.txt", "points3D.txt"):
-        (sparse / name).write_text("")
-    tools = ReconTools(colmap_bin=str(_fake_install(tmp_path / "c")),
-                       tools_dir=tmp_path / "t")
-    assert pl.reconstruct(tools, _dataset(tmp_path), out) == out
+    write_sparse_scene(out / "sparse" / "0", out / "images")
+    tools = ReconTools(colmap_bin=str(_fake_install(tmp_path / "c")), tools_dir=tmp_path / "t")
+    source = _dataset(tmp_path)
+    (source / "images" / "a.jpg").write_bytes(b"initial")
+    lines = []
+    assert pl.reconstruct(tools, source, out, mapper="colmap", progress=lines.append) == out
+    assert len(calls) == 4  # Legacy output has no provenance.
+    manifest = json.loads((out / pl.MANIFEST_NAME).read_text(encoding="utf-8"))
+    assert manifest["effective_mapper"] == "colmap"
+    assert len(manifest["request"]["images_sha256"]) == 64
+    assert len(manifest["mapped_database_sha256"]) == 64
+
+    calls.clear()
+    lines.clear()
+    assert pl.reconstruct(tools, source, out, mapper="colmap", progress=lines.append) == out
+    assert not calls
+    assert any("output cache hit" in line for line in lines)
+
+    assert pl.reconstruct(tools, source, out, mapper="colmap", reuse_output=False) == out
+    assert len(calls) == 4
+
+    calls.clear()
+    assert pl.reconstruct(tools, source, out, mapper="colmap", matcher="sequential") == out
+    assert calls[1][1] == "sequential_matcher"
+
+    calls.clear()
+    image = source / "images" / "a.jpg"
+    stat = image.stat()
+    image.write_bytes(b"changed")
+    os.utime(image, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert pl.reconstruct(tools, source, out, mapper="colmap", matcher="sequential") == out
+    assert len(calls) == 4
+    updated = json.loads((out / pl.MANIFEST_NAME).read_text(encoding="utf-8"))
+    assert updated["request"]["images_sha256"] != manifest["request"]["images_sha256"]
+
+
+def test_reconstruction_refuses_to_publish_after_source_changes(
+    tmp_path, monkeypatch, write_sparse_scene,
+) -> None:
+    tools = ReconTools(colmap_bin=str(_fake_install(tmp_path / "c")), tools_dir=tmp_path / "t")
+    source = _dataset(tmp_path)
+    out = tmp_path / "out"
+    _recorded(monkeypatch, write_sparse_scene)
+    run = pl._run
+
+    def change_source(cmd, progress, cancel_event):
+        rc = run(cmd, progress, cancel_event)
+        if cmd[1] == "image_undistorter":
+            (source / "images" / "a.jpg").write_bytes(b"changed during mapping")
+        return rc
+
+    monkeypatch.setattr(pl, "_run", change_source)
+    lines = []
+    assert pl.reconstruct(tools, source, out, mapper="colmap", progress=lines.append) is None
+    assert not out.exists()
+    assert any("source images changed" in line for line in lines)
 
 
 def test_without_colmap_reconstruction_says_so_instead_of_starting(tmp_path,
@@ -397,3 +454,78 @@ def test_a_database_that_cannot_be_copied_hands_over_the_original(tmp_path) -> N
     lines: list[str] = []
     assert pl._glomap_database(src, tmp_path, lines.append) == src
     assert any("using the original" in line for line in lines)
+
+
+def test_partial_output_is_preserved_until_a_complete_retry(
+    tmp_path, monkeypatch, write_sparse_scene,
+) -> None:
+    tools = ReconTools(colmap_bin=str(_fake_install(tmp_path / "c")), tools_dir=tmp_path / "t")
+    dataset = _dataset(tmp_path)
+    out = tmp_path / "out"
+    write_sparse_scene(out / "sparse" / "0", out / "images")
+    (out / "images" / "b.jpg").unlink()
+    (out / "marker.txt").write_text("previous attempt", encoding="ascii")
+
+    _recorded(monkeypatch, write_sparse_scene)
+    run = pl._run
+
+    def incomplete_undistort(cmd, progress, cancel_event):
+        rc = run(cmd, progress, cancel_event)
+        if cmd[1] == "image_undistorter":
+            stage = Path(cmd[cmd.index("--output_path") + 1])
+            (stage / "images" / "b.jpg").unlink()
+        return rc
+
+    monkeypatch.setattr(pl, "_run", incomplete_undistort)
+    lines = []
+    assert pl.reconstruct(tools, dataset, out, mapper="colmap", progress=lines.append) is None
+    assert "[stage] done" not in lines
+    assert (out / "marker.txt").is_file()
+    assert not list(tmp_path.glob(".out-*"))
+
+    monkeypatch.setattr(pl, "_run", run)
+    assert pl.reconstruct(tools, dataset, out, mapper="colmap") == out
+    assert (out / "images" / "b.jpg").is_file()
+    backups = list(tmp_path.glob(".out-incomplete-*/out/marker.txt"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="ascii") == "previous attempt"
+
+
+def test_cancellation_stops_a_tool_with_no_output():
+    import sys
+    from threading import Event, Timer
+
+    from trainer.backend.sfm import ReconstructionCancelledError
+
+    cancel = Event()
+    timer = Timer(0.1, cancel.set)
+    timer.start()
+    try:
+        with pytest.raises(ReconstructionCancelledError):
+            pl._run([sys.executable, "-c", "import time; time.sleep(20)"], lambda _m: None, cancel)
+    finally:
+        timer.cancel()
+        timer.join()
+
+
+def test_reconstruction_preserves_a_concurrently_published_output(
+    tmp_path, monkeypatch, write_sparse_scene,
+) -> None:
+    tools = ReconTools(colmap_bin=str(_fake_install(tmp_path / "c")), tools_dir=tmp_path / "t")
+    source = _dataset(tmp_path)
+    out = tmp_path / "out"
+    _recorded(monkeypatch, write_sparse_scene)
+    run = pl._run
+
+    def publish_other_run(cmd, progress, cancel_event):
+        rc = run(cmd, progress, cancel_event)
+        if cmd[1] == "image_undistorter":
+            write_sparse_scene(out / "sparse" / "0", out / "images")
+            (out / "marker.txt").write_text("other run", encoding="ascii")
+        return rc
+
+    monkeypatch.setattr(pl, "_run", publish_other_run)
+    with pytest.raises(FileExistsError, match="destination changed"):
+        pl.reconstruct(tools, source, out, mapper="colmap", reuse_output=False)
+    assert (out / "marker.txt").read_text(encoding="ascii") == "other run"
+    assert not list(tmp_path.glob(".out-*"))

@@ -158,6 +158,7 @@ class TrainingHub:
 
         state = self.app._viewer.state
         state.set_recon_cuda(self.app.args.recon_cuda)
+        state.set_mapper(getattr(self.app.args, "recon_mapper", "auto"))
         tools = ReconTools(colmap_bin=self.app.args.colmap_bin,
                            glomap_bin=self.app.args.glomap_bin,
                            recon_cuda=self.app.args.recon_cuda)
@@ -182,11 +183,25 @@ class TrainingHub:
     def _hub_choose_scene(self, tools) -> "str | None":
         """Service panel requests until a scene is ready; ``None`` once the window closes.
         Every branch publishes a state transition so the UI reacts on the same frame."""
+        from trainer.frontend.reconstruction.pipeline import reconstruction_ready
+
         state = self.app._viewer.state
+        readiness_key = None
         while self.app._viewer.is_alive():
             dropped = state.take_dropped()
             if dropped:
                 self._hub_dropped(dropped)
+                readiness_key = None
+
+            snap = state.snapshot()
+            if snap.dataset.kind == KIND_IMAGES and not snap.dataset.scene_dir:
+                key = (snap.dataset.path, snap.mapper)
+                if key != readiness_key:
+                    ready = reconstruction_ready(tools, Path(snap.dataset.path), snap.mapper)
+                    state.tools(ToolsState.READY if ready else ToolsState.MISSING)
+                    readiness_key = key
+            else:
+                readiness_key = None
 
             command = state.take_command()
             if command in ("confirm", "confirm_alt"):
@@ -209,8 +224,10 @@ class TrainingHub:
 
             if command == "install_tools":
                 self._hub_setup_tools(tools)
+                readiness_key = None
             elif command == "reconstruct":
                 self._hub_reconstruct(tools)
+                readiness_key = None
             elif command == "export":
                 self._hub_export_ply()
             elif command == "reveal":
@@ -236,8 +253,10 @@ class TrainingHub:
                 else:
                     if folder:
                         self._hub_dropped(str(folder))
+                        readiness_key = None
             elif command == "load_dropped":
                 self._hub_load_pending_drop()
+                readiness_key = None
             elif command in ("train", "restart"):
                 scene = self._hub_request_training(restart=command == "restart")
                 if scene is not None:
@@ -491,7 +510,14 @@ class TrainingHub:
         state.tools(ToolsState.INSTALLING)
         # The panel's checkbox is the install-time build choice (see ReconTools).
         tools.recon_cuda = state.recon_cuda
-        ready = tools.setup(progress=_progress_relay(state, setup_parser()))
+        try:
+            ready = tools.setup(
+                progress=_progress_relay(state, setup_parser()),
+                require_glomap=(state.mapper == "glomap"),
+            )
+        except (OSError, RuntimeError) as exc:
+            report_exception("reconstruction tool setup failed", exc, state)
+            ready = False
         state.tools(ToolsState.READY if ready else ToolsState.MISSING)
         state.notify("Reconstruction tools ready" if ready
                      else "Tool install failed - see diagnostics",
@@ -501,6 +527,7 @@ class TrainingHub:
 
     def _hub_reconstruct(self, tools) -> None:
         """Run images -> COLMAP for the dropped dataset, with a determinate bar."""
+        from trainer.backend.sfm import ReconstructionCancelledError
         from trainer.frontend.reconstruction import reconstruct
         from trainer.frontend.reconstruction.progress import reconstruction_parser
 
@@ -512,11 +539,27 @@ class TrainingHub:
         self._scene_cache = None
         state.dataset_reconstructing()
         out = Path(source) / "reconstruction"
-        result = reconstruct(tools, source, out, matcher=state.matcher,
-                             progress=_progress_relay(state, reconstruction_parser()))
+        try:
+            result = reconstruct(
+                tools,
+                source,
+                out,
+                matcher=state.matcher,
+                progress=_progress_relay(state, reconstruction_parser()),
+                mapper=state.mapper,
+                backend=getattr(self.app.args, "backend", "vulkan"),
+                device=self.app.device,
+                gpu_lock=self.app.gpu_lock,
+                cancel_event=self.app._viewer.shutdown_event,
+            )
+        except ReconstructionCancelledError:
+            state.dataset_reconstruction_failed("Reconstruction cancelled")
+            return
+        except Exception as exc:
+            report_exception("reconstruction failed", exc, state)
+            result = None
         if result is None:
-            state.dataset_failed("Reconstruction failed - see diagnostics for the "
-                                 "COLMAP output.")
+            state.dataset_reconstruction_failed("Reconstruction failed. See diagnostics for details.")
             state.notify("Reconstruction failed", ERROR)
             return
         state.dataset_detected(KIND_IMAGES, scene_dir=str(result))

@@ -27,14 +27,13 @@ FIXED_POINT_INT32 = FixedPointFormat(dtype=np.int32, buffer_dtype="int", scale=4
 
 def supports_int64_atomics(device: spy.Device) -> bool:
     """Whether ``device`` supports 64-bit integer buffer atomics in compute shaders."""
-    if device.has_feature(spy.Feature.atomic_int64):
-        return True
-    # SlangPy's D3D12 backend omits Feature.atomic_int64 even when SM 6.6 int64 atomics work.
-    return (
-        device.info.api_name == "D3D12"
-        and device.has_feature(spy.Feature.sm_6_6)
-        and device.has_feature(spy.Feature.int64)
-    )
+    if device.info.api_name == "D3D12":
+        # On D3D12, 64-bit atomics only compile at SM 6.6, regardless of Feature.atomic_int64.
+        return (
+            device.has_feature(spy.Feature.sm_6_6)
+            and device.has_feature(spy.Feature.int64)
+        )
+    return device.has_feature(spy.Feature.atomic_int64)
 
 
 def _session_defines(source: Any) -> dict[str, str] | None:

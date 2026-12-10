@@ -57,6 +57,15 @@ class LossConfig:
     alpha_weight: float = 0.0
     ssim_weight: float = 0.2
     l2_weight: float = 0.0
+    mask_mode: str = "none"
+
+    @property
+    def mask_enabled(self) -> bool:
+        return self.mask_mode != "none"
+
+    @property
+    def mask_segments(self) -> bool:
+        return self.mask_mode in ("segment", "segment_and_ignore")
 
 
 @dataclass(frozen=True)
@@ -154,6 +163,7 @@ class ShaderSpecialization:
     splat_kernel: SplatKernel = SplatKernel.GAUSSIAN
     splat_profile_power: float = 1.0
     splat_profile_onset: float = 0.0
+    masking_enabled: bool = False
 
 
 @dataclass(frozen=True)

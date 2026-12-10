@@ -21,6 +21,14 @@ def psnr(rendered: np.ndarray, target: np.ndarray) -> float:
     return -10.0 * math.log10(mse)
 
 
+def masked_psnr(rendered: np.ndarray, target: np.ndarray, mask: np.ndarray) -> float | None:
+    """PSNR over selected pixels, or None when the mask is empty."""
+    valid = np.asarray(mask, dtype=bool)
+    if not valid.any():
+        return None
+    return psnr(rendered[valid], target[valid])
+
+
 def ssim_gaussian_window(window_size: int = 11, sigma: float = 1.5) -> np.ndarray:
     """Normalized 1D Gaussian window, matching the 3DGS / SAD-GS SSIM."""
     coords = np.arange(window_size) - window_size // 2
@@ -72,3 +80,40 @@ def ssim(rendered: np.ndarray, target: np.ndarray) -> float:
                     ((mu_x2 + mu_y2 + C1) * (sigma_x2 + sigma_y2 + C2)))
         ssim_channels.append(ssim_map)
     return float(np.mean(ssim_channels))
+
+
+def masked_ssim(rendered: np.ndarray, target: np.ndarray, mask: np.ndarray) -> float | None:
+    """SSIM whose local statistics and output average use only valid pixels."""
+    from scipy.ndimage import correlate1d
+
+    r = rendered.astype(np.float64)
+    t = target.astype(np.float64)
+    valid = np.asarray(mask, dtype=bool)
+    if r.ndim == 2:
+        r = r[..., None]
+        t = t[..., None]
+    if valid.shape != r.shape[:2]:
+        raise ValueError(f"mask shape {valid.shape} != image shape {r.shape[:2]}")
+    if not valid.any():
+        return None
+
+    def filt(img2d: np.ndarray) -> np.ndarray:
+        rows = correlate1d(img2d, _WIN_1D, axis=0, mode="constant", cval=0.0)
+        return correlate1d(rows, _WIN_1D, axis=1, mode="constant", cval=0.0)
+
+    weights = filt(valid.astype(np.float64)) + 1.0 - filt(np.ones_like(valid, dtype=np.float64))
+    safe = np.maximum(weights, 1e-12)
+    values = []
+    for c in range(r.shape[-1]):
+        x = r[..., c] * valid
+        y = t[..., c] * valid
+        mu_x = filt(x) / safe
+        mu_y = filt(y) / safe
+        sigma_x2 = filt(x * x) / safe - mu_x * mu_x
+        sigma_y2 = filt(y * y) / safe - mu_y * mu_y
+        sigma_xy = filt(x * y) / safe - mu_x * mu_y
+        values.append((((2 * mu_x * mu_y + 0.01 ** 2) *
+                        (2 * sigma_xy + 0.03 ** 2)) /
+                       ((mu_x * mu_x + mu_y * mu_y + 0.01 ** 2) *
+                        (sigma_x2 + sigma_y2 + 0.03 ** 2)))[valid])
+    return float(np.mean(np.concatenate(values)))

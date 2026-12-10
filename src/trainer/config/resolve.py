@@ -40,6 +40,7 @@ def shader_specialization(args: argparse.Namespace) -> ShaderSpecialization:
         hardness_is_one=float(args.extinction_hardness) <= 1.0,
         stbn_enabled=enabled,
         stbn_staged_fraction=(max(staged, fraction) if enabled and staged else 0.0),
+        masking_enabled=args.mask_mode != "none",
         adam_bf16=args.adam_moments == "bf16",
         splat_kernel=SplatKernel(args.splat_kernel),
         splat_profile_power=float(args.splat_profile_power),
@@ -158,10 +159,10 @@ def _loss_and_lrs(args: argparse.Namespace,
               f"lambda_ssim={args.lambda_ssim}, scale_lr=0.01, rot_lr=0.002, "
               f"opacity_lr=0.05, sh0_lr=0.0025")
         return (LossConfig(alpha_weight=args.w_alpha, ssim_weight=args.lambda_ssim,
-                           l2_weight=args.sad_lambda_l2),
+                           l2_weight=args.sad_lambda_l2, mask_mode=args.mask_mode),
                 AdamLRs(scale=0.01, rot=0.002, opacity=0.05, color=0.0025))
     return (LossConfig(alpha_weight=args.w_alpha, ssim_weight=args.lambda_ssim,
-                       l2_weight=args.lambda_l2),
+                       l2_weight=args.lambda_l2, mask_mode=args.mask_mode),
             AdamLRs())
 
 

@@ -62,6 +62,8 @@ class StructureTensor(ComputePass):
         if kernels is None:
             kernels = KernelLibrary(device)
         super().__init__(commands, kernels)
+        self._masking_enabled = kernels.has_define("MASKING_ENABLED")
+        self._no_mask_args: dict = {}
         self.device = device
         self.runtime = commands.runtime
         self.width = int(width)
@@ -93,22 +95,24 @@ class StructureTensor(ComputePass):
     def _dispatch_2d(self, kernel, marker: str, **kwargs) -> None:
         self._dispatch(kernel, marker, thread_count=self._threads, **kwargs)
 
-    def _blur(self, src: spy.Texture, dst: spy.Texture, sigma: float) -> None:
+    def _blur(self, src: spy.Texture, dst: spy.Texture, sigma: float,
+              mask: spy.Texture) -> None:
         """Separable Gaussian (scipy ``mode='nearest'``); in place is fine."""
         radius = _blur_radius(sigma)
+        mask_args = {"mask_image": mask} if self._masking_enabled else self._no_mask_args
         self._dispatch_2d(self._k.blur_h, "st_blur_h", src=src, dst=self._scratch,
-                          dim=self._dim, sigma=float(sigma), radius=int(radius))
+                          dim=self._dim, sigma=float(sigma), radius=int(radius), **mask_args)
         self._dispatch_2d(self._k.blur_v, "st_blur_v", src=self._scratch, dst=dst,
-                          dim=self._dim, sigma=float(sigma), radius=int(radius))
+                          dim=self._dim, sigma=float(sigma), radius=int(radius), **mask_args)
 
     def record(self, src: spy.Texture, dst: spy.Texture) -> None:
         """Record the field of the sRGB image in ``src`` into ``dst``; no submit."""
         k = self._k
         with self._marker_group("structure_tensor"):
-            self._blur(src, self._smoothed, self.sigma_base)
+            self._blur(src, self._smoothed, self.sigma_base, src)
             self._dispatch_2d(k.sobel_tensor, "st_sobel_tensor", smoothed=self._smoothed,
                               tensorOut=self._base, dim=self._dim)
-            self._blur(self._base, self._base, 1.0)
+            self._blur(self._base, self._base, 1.0, src)
             self._dispatch(k.clear_max_trace, "st_clear_max_trace",
                            thread_count=[1, 1, 1], maxTrace=self._max_trace.storage)
             self._dispatch_2d(k.reduce_max_trace, "st_reduce_max_trace", tensorIn=self._base,
@@ -123,12 +127,12 @@ class StructureTensor(ComputePass):
                 sigma_inc = math.sqrt(max(1e-6, target_sigma ** 2 - sigma_accum ** 2))
                 freq_sq = (OMEGA_CALIBRATION / target_sigma) ** 2
                 following = self._cascade[level % 2]
-                self._blur(current, following, sigma_inc)
+                self._blur(current, following, sigma_inc, src)
                 self._dispatch_2d(k.dog_band, "st_dog_band", cur=current, nxt=following,
                                   bandOut=self._band, dim=self._dim)
                 if level > 0:
-                    self._blur(self._band, self._band, target_sigma * 2.0)
-                self._blur(self._base, self._integrated, self.rho_factor * target_sigma)
+                    self._blur(self._band, self._band, target_sigma * 2.0, src)
+                self._blur(self._base, self._integrated, self.rho_factor * target_sigma, src)
                 self._dispatch_2d(k.accumulate_level, "st_accumulate_level", band=self._band,
                                   intTensor=self._integrated, accum=self._accum, dim=self._dim,
                                   gamma=float(self.gamma), freq_sq=float(freq_sq))
@@ -148,6 +152,7 @@ class StructureTensor(ComputePass):
                 "build a StructureTensor per resolution")
         rgba = np.zeros((height, width, 4), dtype=np.float32)
         rgba[..., :3] = image[..., :3]
+        rgba[..., 3] = image[..., 3] if image.shape[2] >= 4 else 1.0
         self.image.copy_from_numpy(np.ascontiguousarray(rgba))
         with self._commands.recording("structure_tensor"):
             self.record(self.image, self.output)

@@ -108,3 +108,29 @@ def test_one_instance_serves_successive_views(gpu_device) -> None:
     for omega in (0.05, 0.15):
         image = _grating(32, 40, omega=omega, axis="x")
         _assert_field_close(structure_tensor_field(image), builder.compute(image))
+
+
+def test_masked_pixels_do_not_affect_structure(gpu_device) -> None:
+    from _gpu_testkit import get_slang_session
+    from trainer.backend.compute.kernels import KernelLibrary
+
+    rng = np.random.default_rng(42)
+    image = rng.random((24, 24, 4), dtype=np.float32)
+    image[..., 3] = 1.0
+    image[:, :12, 3] = 0.5
+    changed = image.copy()
+    changed[:, :12, :3] = 1.0 - changed[:, :12, :3]
+    session = get_slang_session(gpu_device, {"MASKING_ENABLED": "1"})
+    builder = StructureTensor(gpu_device, 24, 24, kernels=KernelLibrary(gpu_device, session))
+    np.testing.assert_allclose(builder.compute(image), builder.compute(changed), atol=1e-6)
+
+
+def test_opaque_mask_matches_unmasked_structure(gpu_device) -> None:
+    from _gpu_testkit import get_slang_session
+    from trainer.backend.compute.kernels import KernelLibrary
+
+    image = np.random.default_rng(42).random((24, 24, 3), dtype=np.float32)
+    session = get_slang_session(gpu_device, {"MASKING_ENABLED": "1"})
+    masked = StructureTensor(gpu_device, 24, 24, kernels=KernelLibrary(gpu_device, session))
+    ordinary = StructureTensor(gpu_device, 24, 24)
+    np.testing.assert_allclose(masked.compute(image), ordinary.compute(image), rtol=2e-3, atol=1e-5)

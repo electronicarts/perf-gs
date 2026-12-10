@@ -182,6 +182,11 @@ SETTINGS: tuple[Setting, ...] = (
             help="SSIM loss weight (3DGS default 0.2); 0 = pure L2",
             minimum=0.0, maximum=1.0, speed=0.005, fmt="%.3f",
             note="0 = pure L1/L2"),
+    Setting("mask_mode", "mask mode", "loss", str, default="none",
+            choices=("none", "ignore", "segment", "segment_and_ignore"),
+            about="Use masks/ and image alpha during training.",
+            help="none disables masks; ignore excludes masked pixels; segment trains "
+                 "masked pixels as empty space."),
     Setting("log_every", "log every N iters", "loss", int, default=0,
             about="How often the loss graph and the log sample loss and PSNR. Each "
                   "sample briefly stalls the GPU.",

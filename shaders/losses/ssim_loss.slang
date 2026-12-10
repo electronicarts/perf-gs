@@ -3,6 +3,10 @@
 #include "../common/types.slang"
 #include "../common/stbn.slang"
 
+#ifndef MASKING_ENABLED
+#define MASKING_ENABLED 0
+#endif
+
 // SSIM over an 11x11 Gaussian window (sigma 1.5, zero padding) as in 3DGS. Separable and LDS-tiled:
 // a 16x16 group stages its tile plus a 5-texel apron (26x26), row-filters it, then column-filters.
 
@@ -49,7 +53,12 @@ uint columnTap(uint3 thread, int k)
 // Pass 1: the back-projection maps m1, m2, m3 per channel.
 groupshared float gs_x[3][APRON_TEXELS];        // rendered, per channel
 groupshared float gs_y[3][APRON_TEXELS];        // target, per channel
+#if MASKING_ENABLED
+groupshared float gs_mask[APRON_TEXELS];        // valid-pixel mask
+groupshared float gs_moments[6][ROW_SUMS];      // row sums of x, y, xx, yy, xy, mask
+#else
 groupshared float gs_moments[5][ROW_SUMS];      // row sums of x, y, xx, yy, xy
+#endif
 
 [shader("compute")]
 [numthreads(16, 16, 1)]
@@ -67,17 +76,28 @@ void ssimComputeMaps(
     for (uint i = t; i < APRON_TEXELS; i += THREADS)
     {
         int2 q = apronTexel(gid, i);
-        float3 x = float3(0.0), y = float3(0.0);   // zero padding
+        float3 x = float3(0.0), y = float3(0.0);
+#if MASKING_ENABLED
+        float mask = 1.0;
+#endif
         if (insideFrame(q, frame_dim))
         {
             x = output_image[uint2(q)].rgb;
             y = target_image[uint2(q)].rgb;
+#if MASKING_ENABLED
+            mask = MASKING_ENABLED == 0 || target_image[uint2(q)].a >= 0.99 ? 1.0 : 0.0;
+            x *= mask;
+            y *= mask;
+#endif
         }
         [unroll] for (uint c = 0; c < 3; c++)
         {
             gs_x[c][i] = x[c];
             gs_y[c][i] = y[c];
         }
+#if MASKING_ENABLED
+        gs_mask[i] = mask;
+#endif
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -88,6 +108,9 @@ void ssimComputeMaps(
         {
             uint base = rowSumBase(i);
             float sx = 0.0, sy = 0.0, sxx = 0.0, syy = 0.0, sxy = 0.0;
+#if MASKING_ENABLED
+            float sm = 0.0;
+#endif
             [unroll] for (int k = 0; k < WINDOW; k++)
             {
                 float x = gs_x[c][base + k];
@@ -97,12 +120,18 @@ void ssimComputeMaps(
                 sxx += GAUSS[k] * x * x;
                 syy += GAUSS[k] * y * y;
                 sxy += GAUSS[k] * x * y;
+#if MASKING_ENABLED
+                sm += GAUSS[k] * gs_mask[base + k];
+#endif
             }
             gs_moments[0][i] = sx;
             gs_moments[1][i] = sy;
             gs_moments[2][i] = sxx;
             gs_moments[3][i] = syy;
             gs_moments[4][i] = sxy;
+#if MASKING_ENABLED
+            gs_moments[5][i] = sm;
+#endif
         }
         GroupMemoryBarrierWithGroupSync();
 
@@ -128,7 +157,14 @@ void ssimComputeMaps(
     uint2 p = gid.xy * TILE + gtid.xy;
     if (p.x >= frame_dim.x || p.y >= frame_dim.y) return;
 
+#if MASKING_ENABLED
+    float sw = 0.0;
+    [unroll] for (int k = 0; k < WINDOW; k++)
+        sw += GAUSS[k] * gs_moments[5][columnTap(gtid, k)];
+    float inv_w = sw > 1e-6 ? 1.0 / sw : 0.0;
+#else
     float inv_w = INV_WINDOW_SUM;
+#endif
     mu_x *= inv_w;  mu_y *= inv_w;
     float3 sigma_x2 = Ex2 * inv_w - mu_x * mu_x;
     float3 sigma_y2 = Ey2 * inv_w - mu_y * mu_y;
@@ -151,9 +187,10 @@ void ssimComputeMaps(
     float3 m2 = (2.0 * dS_dsx2) * inv_w;
     float3 m3 = (dS_dsxy) * inv_w;
 
-    ssim_m1[p] = float4(m1, 0.0);
-    ssim_m2[p] = float4(m2, 0.0);
-    ssim_m3[p] = float4(m3, 0.0);
+    bool keep = MASKING_ENABLED == 0 || target_image[p].a >= 0.99;
+    ssim_m1[p] = keep ? float4(m1, 0.0) : float4(0.0);
+    ssim_m2[p] = keep ? float4(m2, 0.0) : float4(0.0);
+    ssim_m3[p] = keep ? float4(m3, 0.0) : float4(0.0);
 }
 
 // Pass 2: convolve the maps, assemble the SSIM gradient, blend with L1 + alpha. STBN masks only
@@ -179,7 +216,13 @@ void ssimGradient(
     uniform uint2 frame_dim,
     uniform float lambda_ssim,
     uniform float w_alpha,
-    uniform float lambda_l2)
+    uniform float lambda_l2
+#if MASKING_ENABLED
+    , uniform uint mask_segments,
+    uniform float mask_scale,
+    uniform float segment_scale
+#endif
+    )
 {
     uint t = gtid.y * TILE + gtid.x;
     for (uint i = t; i < APRON_TEXELS; i += THREADS)
@@ -248,6 +291,16 @@ void ssimGradient(
 
     float4 rendered = output_image[p];
     float4 target = target_image[p];
+    bool keep = MASKING_ENABLED == 0 || target.a >= 0.99;
+#if MASKING_ENABLED
+    if (!keep)
+    {
+        bool segment = mask_segments != 0u && target.a >= 0.25;
+        float grad_alpha = segment ? sign(rendered.a) : 0.0;
+        dL_dC[p] = float4(0.0, 0.0, 0.0, grad_alpha * stbn_scale * segment_scale);
+        return;
+    }
+#endif
     float3 x = rendered.rgb;
     float3 y = target.rgb;   // sRGB, no linearization
 
@@ -266,5 +319,9 @@ void ssimGradient(
     if (w_alpha > 0.0)
         grad_alpha = w_alpha * sign(rendered.a - target.a);
 
+#if MASKING_ENABLED
+    dL_dC[p] = float4(grad_rgb * stbn_scale * mask_scale, grad_alpha * stbn_scale * mask_scale);
+#else
     dL_dC[p] = float4(grad_rgb * stbn_scale, grad_alpha * stbn_scale);
+#endif
 }

@@ -157,3 +157,160 @@ def test_ssim_grad_matches_reference(gpu_device, size: tuple[int, int]):
     # SSIM stats blow up near flat regions (D -> C2), so use a rel tolerance
     # with an absolute floor. Float32 shader vs float64 reference.
     np.testing.assert_allclose(dL_dC_gpu, dL_dC_ref, rtol=2e-3, atol=2e-4)
+
+
+def test_masked_ssim_zeroes_invalid_pixel_gradient(gpu_device):
+    width, height = 24, 24
+    from _gpu_testkit import get_slang_session
+
+    pipeline = TestPipeline(
+        device=gpu_device, width=width, height=height, max_splats=16,
+        slang_session=get_slang_session(gpu_device, {"MASKING_ENABLED": "1"}),
+        loss_config=LossConfig(ssim_weight=LAMBDA_SSIM, mask_mode="ignore"),
+    )
+    pipeline.set_primitive_from_numpy(**_scene())
+    target = np.ones((height, width, 4), dtype=np.float32)
+    target[..., :3] = _target(height, width)
+    target[:, :width // 2, 3] = 0.0
+    pipeline.targets.select(pipeline.targets.pack(target))
+    camera = simple_camera(width, height, (0.0, 0.0, 0.0), target=(0.0, 0.0, 1.0))
+
+    pipeline.forward_and_loss(camera)
+    gpu_device.wait_for_idle()
+
+    gradient = pipeline.buffers.loss.image_gradient.to_numpy()[..., :3]
+    np.testing.assert_array_equal(gradient[:, :width // 2], 0.0)
+    assert np.isfinite(gradient[:, width // 2:]).all()
+
+
+def test_masked_ssim_gradient_matches_finite_difference(gpu_device):
+    from types import SimpleNamespace
+    import slangpy as spy
+    from _gpu_testkit import get_slang_session
+    from trainer.backend.compute.gpu import CommandRecorder, GpuRuntime
+    from trainer.backend.compute.kernels import KernelLibrary
+    from trainer.backend.render.losses import MaskedImageLoss
+    from trainer.common.metrics import masked_ssim
+
+    width, height = 24, 24
+    usage = spy.TextureUsage.shader_resource | spy.TextureUsage.unordered_access
+    def texture():
+        return gpu_device.create_texture(type=spy.TextureType.texture_2d,
+            format=spy.Format.rgba32_float, width=width, height=height, usage=usage)
+
+    rng = np.random.default_rng(42)
+    rendered = rng.random((height, width, 4), dtype=np.float32)
+    target = np.ones((height, width, 4), dtype=np.float32)
+    target[..., :3] = _target(height, width)
+    target[:, :width // 2, 3] = 0.0
+    rendered_texture, target_texture = texture(), texture()
+    rendered_texture.copy_from_numpy(rendered)
+    target_texture.copy_from_numpy(target)
+    resources = SimpleNamespace(image_gradient=texture(), ssim_m1=texture(),
+                                ssim_m2=texture(), ssim_m3=texture())
+    table = spy.NDBuffer(device=gpu_device, dtype="uint", shape=(1,),
+                         usage=spy.BufferUsage.shader_resource | spy.BufferUsage.unordered_access)
+    session = get_slang_session(gpu_device, {"MASKING_ENABLED": "1"})
+    recorder = CommandRecorder(GpuRuntime(gpu_device))
+    loss = MaskedImageLoss(recorder, KernelLibrary(gpu_device, session), resources=resources,
+                           width=width, height=height, targets=SimpleNamespace(mask_scale=1.0, segment_scale=1.0),
+                           config=LossConfig(ssim_weight=1.0, mask_mode="ignore"))
+    with recorder.recording("masked_loss"):
+        loss.record(rendered=rendered_texture, target=target_texture, stbn_kwargs=dict(stbn_table=table.storage,
+                    stbn_dims=spy.uint2(1, 1), stbn_slice=0, stbn_tile_pixels=64))
+    gpu_device.wait_for_idle()
+    gradient = resources.image_gradient.to_numpy()[..., :3]
+    rendered = rendered[..., :3].astype(np.float64)
+    mask = target[..., 3] >= 0.99
+    scale = 3 * np.count_nonzero(mask)
+    epsilon = 1e-4
+    for y, x, channel in [(0, 12, 0), (12, 12, 1), (12, 18, 2), (23, 23, 0)]:
+        positive, negative = rendered.copy(), rendered.copy()
+        positive[y, x, channel] += epsilon
+        negative[y, x, channel] -= epsilon
+        expected = -(masked_ssim(positive, target[..., :3], mask) -
+                     masked_ssim(negative, target[..., :3], mask)) * scale / (2 * epsilon)
+        np.testing.assert_allclose(gradient[y, x, channel], expected, rtol=2e-2, atol=2e-3)
+    np.testing.assert_array_equal(gradient[~mask], 0.0)
+
+
+@pytest.mark.parametrize("ssim_weight", [0.0, 0.2])
+def test_segmentation_gradient_has_its_own_scale(gpu_device, ssim_weight):
+    from types import SimpleNamespace
+    import slangpy as spy
+    from _gpu_testkit import get_slang_session
+    from trainer.backend.compute.gpu import CommandRecorder, GpuRuntime
+    from trainer.backend.compute.kernels import KernelLibrary
+    from trainer.backend.render.losses import MaskedImageLoss
+
+    width, height = 16, 16
+    usage = spy.TextureUsage.shader_resource | spy.TextureUsage.unordered_access
+    def texture():
+        return gpu_device.create_texture(type=spy.TextureType.texture_2d,
+            format=spy.Format.rgba32_float, width=width, height=height, usage=usage)
+
+    rendered = np.full((height, width, 4), 0.8, dtype=np.float32)
+    target = np.full((height, width, 4), 0.2, dtype=np.float32)
+    target[..., 3] = 0.0
+    target[:, :4, 3] = 1.0
+    target[:, 4:12, 3] = 0.5
+    output, reference = texture(), texture()
+    output.copy_from_numpy(rendered)
+    reference.copy_from_numpy(target)
+    resources = SimpleNamespace(image_gradient=texture(), ssim_m1=texture(),
+                                ssim_m2=texture(), ssim_m3=texture())
+    table = spy.NDBuffer(device=gpu_device, dtype="uint", shape=(1,),
+                         usage=spy.BufferUsage.shader_resource | spy.BufferUsage.unordered_access)
+    session = get_slang_session(gpu_device, {"MASKING_ENABLED": "1"})
+    recorder = CommandRecorder(GpuRuntime(gpu_device))
+    loss = MaskedImageLoss(recorder, KernelLibrary(gpu_device, session), resources=resources,
+                           width=width, height=height, targets=SimpleNamespace(mask_scale=4.0, segment_scale=2.0),
+                           config=LossConfig(ssim_weight=ssim_weight, mask_mode="segment_and_ignore"))
+    with recorder.recording("segment_loss"):
+        loss.record(rendered=output, target=reference, stbn_kwargs=dict(stbn_table=table.storage, stbn_dims=spy.uint2(1, 1),
+                                     stbn_slice=0, stbn_tile_pixels=64))
+    gpu_device.wait_for_idle()
+    gradient = resources.image_gradient.to_numpy()
+    np.testing.assert_array_equal(gradient[:, 4:12, :3], 0.0)
+    np.testing.assert_array_equal(gradient[:, 4:12, 3], 2.0)
+    np.testing.assert_array_equal(gradient[:, 12:], 0.0)
+    if ssim_weight == 0:
+        np.testing.assert_array_equal(gradient[:, :4, :3], 4.0)
+
+
+def test_unmasked_loss_matches_reference_without_rendering(gpu_device):
+    from types import SimpleNamespace
+    import slangpy as spy
+    from trainer.backend.compute.gpu import CommandRecorder, GpuRuntime
+    from trainer.backend.compute.kernels import KernelLibrary
+    from trainer.backend.render.losses import ImageLoss
+
+    width, height = 24, 24
+    usage = spy.TextureUsage.shader_resource | spy.TextureUsage.unordered_access
+    def texture():
+        return gpu_device.create_texture(type=spy.TextureType.texture_2d,
+            format=spy.Format.rgba32_float, width=width, height=height, usage=usage)
+
+    rng = np.random.default_rng(42)
+    rendered = rng.random((height, width, 4), dtype=np.float32)
+    target = np.ones((height, width, 4), dtype=np.float32)
+    target[..., :3] = _target(height, width)
+    output, reference = texture(), texture()
+    output.copy_from_numpy(rendered)
+    reference.copy_from_numpy(target)
+    resources = SimpleNamespace(image_gradient=texture(), ssim_m1=texture(),
+                                ssim_m2=texture(), ssim_m3=texture())
+    table = spy.NDBuffer(device=gpu_device, dtype="uint", shape=(1,),
+                         usage=spy.BufferUsage.shader_resource | spy.BufferUsage.unordered_access)
+    recorder = CommandRecorder(GpuRuntime(gpu_device))
+    loss = ImageLoss(recorder, KernelLibrary(gpu_device), resources=resources,
+                     width=width, height=height, config=LossConfig(ssim_weight=LAMBDA_SSIM))
+    with recorder.recording("unmasked_loss"):
+        loss.record(rendered=output, target=reference,
+                    stbn_kwargs=dict(stbn_table=table.storage, stbn_dims=spy.uint2(1, 1),
+                                     stbn_slice=0, stbn_tile_pixels=64))
+    gpu_device.wait_for_idle()
+    gradient = resources.image_gradient.to_numpy()[..., :3]
+    expected = _ssim_grad_reference(rendered[..., :3].astype(np.float64),
+                                    target[..., :3].astype(np.float64))
+    np.testing.assert_allclose(gradient, expected, rtol=2e-3, atol=2e-4)

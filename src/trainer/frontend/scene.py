@@ -77,7 +77,8 @@ def load_scene_context(args: argparse.Namespace, prepared: ColmapDataset | None 
     if getattr(args, "stereo_init", False) and initial_count < args.max_splats:
         from trainer.data.stereo import DEFAULT_SEED_LIMIT, seed_from_stereo
         limit = min(DEFAULT_SEED_LIMIT, args.max_splats - initial_count)
-        initial_count += seed_from_stereo(colmap_scene, train_indices, limit=limit)
+        initial_count += seed_from_stereo(
+            colmap_scene, train_indices, limit=limit, mask_mode=args.mask_mode)
     if args.eval_holdout:
         print(f"[eval] holdout protocol ON (stride={stride}): "
               f"{len(train_indices)} train / {len(test_indices)} test cameras. "

@@ -77,3 +77,9 @@ def test_schedule_preview_survives_zero_reset_every() -> None:
     fired = [it for it in range(1, cfg.iterations + 1)
              if sched.events_at(it).preview]
     assert 1050 in fired  # 1000 + 50 (no +350 since resets are disabled)
+
+
+def test_masking_rejects_alpha_loss() -> None:
+    with pytest.raises(ConfigError, match="--w-alpha cannot be combined"):
+        _validate(_args(mask_mode="ignore", w_alpha=1.0))
+    _validate(_args(mask_mode="none", w_alpha=1.0))

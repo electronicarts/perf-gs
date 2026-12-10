@@ -254,6 +254,7 @@ def test_fps_measurement_does_not_count_time_waiting_at_a_checkpoint(monkeypatch
 
 def _application(tmp_path, viewer, pipeline, events):
     app = object.__new__(TrainingApplication)
+    app.config = SimpleNamespace(loss=SimpleNamespace(mask_enabled=False))
     app.args = SimpleNamespace(iters=3, profile_run=False, evaluation=True,
                                final_test_psnr=True, run_report=False,
                                flat_bucket_backward=False)
@@ -454,3 +455,70 @@ def test_viewer_crash_does_not_abort_active_worker() -> None:
 
     app.run_with_viewer(worker)
     assert completed == [True]
+
+
+def test_masked_evaluation_excludes_empty_views(tmp_path):
+    targets = [np.full((16, 16, 4), 0.5, dtype=np.float32) for _ in range(3)]
+    targets[0][..., 3] = 0
+    targets[1][..., 3] = 1
+    targets[2][..., 3] = 0
+    pipeline, stream = _Pipeline(), io.StringIO()
+    score, _ = evaluation.eval_test_psnr_srgb(pipeline, _scene(), [0, 1, 2], targets,
+                                               mask_enabled=True)
+    expected = -10 * np.log10(0.25 ** 2)
+    assert score == pytest.approx(expected)
+    evaluation.run_eval_sweep(
+        pipeline=pipeline, scene=_scene(), it=3, test_indices=[0, 1, 2],
+        targets_srgb=targets, targets_linear=lambda i: targets[i][..., :3],
+        cams_dir=tmp_path, eval_curve_json=stream, t_start=time.time(),
+        eval_time_total=0.0, eval_holdout=True, mask_enabled=True)
+    sweep = json.loads(stream.getvalue())
+    assert sweep["psnr_srgb"] == pytest.approx(expected)
+    assert sweep["n_metric_cams"] == 1
+    views, report = run_report.evaluate_test_views(pipeline, _scene(), [0, 1, 2], targets,
+                                                    render_dir=None, mask_enabled=True)
+    assert [view["psnr_srgb"] is None for view in views] == [True, False, True]
+    assert report["n_metric_views"] == 1
+    assert report["psnr_srgb"] == pytest.approx(expected)
+
+
+def test_all_empty_masks_produce_no_metric(tmp_path):
+    targets = [np.zeros((16, 16, 4), dtype=np.float32) for _ in range(3)]
+    pipeline, stream = _Pipeline(), io.StringIO()
+    score, _ = evaluation.eval_test_psnr_srgb(pipeline, _scene(), [0, 1, 2], targets,
+                                               mask_enabled=True)
+    assert score is None
+    evaluation.run_eval_sweep(
+        pipeline=pipeline, scene=_scene(), it=3, test_indices=[0, 1, 2],
+        targets_srgb=targets, targets_linear=lambda i: targets[i][..., :3],
+        cams_dir=tmp_path, eval_curve_json=stream, t_start=time.time(),
+        eval_time_total=0.0, eval_holdout=True, mask_enabled=True)
+    sweep = json.loads(stream.getvalue())
+    assert sweep["psnr_srgb"] is None
+    assert sweep["n_metric_cams"] == 0
+    _, report = run_report.evaluate_test_views(pipeline, _scene(), [0, 1, 2], targets,
+                                                render_dir=None, mask_enabled=True)
+    assert report["psnr_srgb"] is None
+    assert report["n_metric_views"] == 0
+
+
+def test_final_metrics_exclude_empty_masks(tmp_path, monkeypatch):
+    monkeypatch.setattr(post_training, "save_ply", lambda *_args: None)
+    targets = [np.full((16, 16, 4), 0.5, dtype=np.float32) for _ in range(3)]
+    targets[0][..., 3] = 0
+    targets[1][..., 3] = 1
+    targets[2][..., 3] = 0
+    post_training.run_post_training(
+        pipeline=_Pipeline(), scene=_scene(),
+        args=SimpleNamespace(profile_run=False, compute_final_metrics=True,
+                             evaluation=True, psnr_curve=False, mip_splatting=False,
+                             eval_holdout=True),
+        run_dir=tmp_path, cams_dir=tmp_path / "cams", targets_srgb=targets,
+        targets_linear=lambda i: targets[i][..., :3], test_indices=[0, 1, 2],
+        stride=1, n_cams=3, train_wall_s=1.0, completed_iters=3,
+        t_start=time.time(), mask_enabled=True)
+    summary = json.loads((tmp_path / "final_psnr.json").read_text())
+    assert summary["n_test_metric_cams"] == 1
+    assert summary["psnr_srgb"] == pytest.approx(-10 * np.log10(0.25 ** 2))
+    assert summary["per_cam"][0]["psnr_srgb"] is None
+    assert summary["per_cam"][0]["mse_srgb"] is None

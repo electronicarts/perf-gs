@@ -50,21 +50,26 @@ def test_budget_accounts_for_optional_structure_resources(gpu_device):
     assert structure - simple == 7_000_000 * 60 + 4
 
 
-def test_only_training_camera_targets_are_uploaded(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mask_mode", ["none", "ignore", "segment", "segment_and_ignore"])
+def test_only_training_camera_targets_are_uploaded(tmp_path, monkeypatch, mask_mode):
     monkeypatch.chdir(tmp_path)
     args = build_parser().parse_args(["--scene", "unused", "--no-viewer"])
     app = TrainingApplication(args)
     app.scene_context = SimpleNamespace(train_indices=[1, 3], width=8, height=8)
-    app.targets = SimpleNamespace(srgb=[0, 1, 2, 3])
+    tiles = [np.zeros(1, np.uint32) for _ in range(4)] if mask_mode == "ignore" else []
+    app.targets = SimpleNamespace(srgb=[0, 1, 2, 3], mask_scales=[1.0] * 4,
+                                  segment_scales=[1.0] * 4, mask_tiles=tiles)
     app.config = SimpleNamespace(densify_mode=DensificationMode.SIMPLE)
     uploads = []
     app.pipeline = SimpleNamespace(targets=SimpleNamespace(
         pack=lambda image: image,
-        upload=lambda image: uploads.append(image) or f"texture-{image}"))
+        upload=lambda image: uploads.append(image) or f"texture-{image}"),
+        rasterizer=SimpleNamespace(create_tile_mask=lambda mask: mask))
     app._prepare_textures()
     assert uploads == [1, 3]
     assert app.target_textures == {1: "texture-1", 3: "texture-3"}
     assert app.structure_textures == {}
+    assert set(app.target_mask_tiles) == ({1, 3} if mask_mode == "ignore" else set())
 
 
 @pytest.mark.parametrize("mode", list(DensificationMode))

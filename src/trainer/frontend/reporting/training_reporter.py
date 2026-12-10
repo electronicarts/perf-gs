@@ -94,28 +94,38 @@ class TrainingReporter:
             return False, current_count
 
         clipped = np.clip(rendered, 0.0, 1.0)
-        mse = float(np.mean((clipped - target) ** 2))
-        self._rolling_loss = (
-            mse if self._rolling_loss is None
-            else 0.98 * self._rolling_loss + 0.02 * mse)
-        psnr_value = psnr(clipped, target)
+        reference = target[..., :3]
+        if getattr(self._args, "mask_mode", "none") != "none":
+            valid = target[..., 3] >= 0.99
+            clipped, reference = clipped[valid], reference[valid]
+        if clipped.size:
+            mse = float(np.mean((clipped - reference) ** 2))
+            self._rolling_loss = (mse if self._rolling_loss is None
+                                  else 0.98 * self._rolling_loss + 0.02 * mse)
+            psnr_value = psnr(clipped, reference)
+        else:
+            mse = None
+            psnr_value = None
         elapsed = time.time() - self._started_at
         rate = context.step_number / max(elapsed, 1e-9)
+        loss_text = f"{self._rolling_loss:.5f}" if mse is not None else "n/a"
+        psnr_text = f"{psnr_value:.2f}" if psnr_value is not None else "n/a"
         line = (
             f"iter {context.step_number:6d}  cam {context.camera_index:2d}  "
-            f"loss={self._rolling_loss:.5f}  psnr={psnr_value:5.2f} dB  "
+            f"loss={loss_text}  psnr={psnr_text} dB  "
             f"lr_mean={context.learning_rates.mean:.2e}  n_g={count:6d}  "
             f"{rate:5.1f} it/s")
         print(line)
         self._state.log(line)
         self._state.publish_training(
             step=context.step_number, gaussians=count, it_per_s=rate,
-            loss=self._rolling_loss, psnr=psnr_value, elapsed_s=elapsed)
+            loss=self._rolling_loss if mse is not None else None,
+            psnr=psnr_value, elapsed_s=elapsed)
         self._artifacts.log_txt.write(line + "\n")
         self._artifacts.log_json.write(json.dumps({
             "iter": context.step_number,
             "cam_idx": context.camera_index,
-            "loss_rolling": self._rolling_loss,
+            "loss_rolling": self._rolling_loss if mse is not None else None,
             "loss_instant": mse,
             "psnr_instant": psnr_value,
             "lr_mean": context.learning_rates.mean,

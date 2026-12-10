@@ -10,6 +10,7 @@ import numpy as np
 
 from trainer.data.colmap import ColmapDataset, _srgb_colors_to_sh0, load_colmap_image
 from trainer.data.parallel import map_ordered
+from trainer.data.targets import load_training_mask
 
 DEFAULT_SEED_LIMIT = 256_000
 
@@ -21,7 +22,7 @@ def _intrinsics(projection, width, height):
                      [0, 0, 1]], dtype=np.float64)
 
 
-def _matched_pixels(left, right):
+def _matched_pixels(left, right, left_mask=None, right_mask=None):
     gray, other = (cv2.cvtColor(image, cv2.COLOR_RGB2GRAY) for image in (left, right))
     height, width = gray.shape
     span = min(96, ((width - 5) // 16) * 16)
@@ -34,10 +35,15 @@ def _matched_pixels(left, right):
     right_x = np.clip(np.rint(x - disparity).astype(int), 0, width - 1)
     keep = (disparity > 3) & (abs(disparity - reverse[y, right_x]) < 1.2) & (gray[y, x] > 3)
     keep &= np.max(abs(left[y, x].astype(np.float32) - right[y, right_x]), axis=2) < 32
+    if left_mask is not None:
+        keep &= left_mask[y, x] >= 0.99
+    if right_mask is not None:
+        keep &= right_mask[y, right_x] >= 0.99
     return x[keep], y[keep], disparity[keep]
 
 
-def seed_from_stereo(dataset: ColmapDataset, train_indices: Sequence[int], limit: int = DEFAULT_SEED_LIMIT) -> int:
+def seed_from_stereo(dataset: ColmapDataset, train_indices: Sequence[int], limit: int = DEFAULT_SEED_LIMIT,
+                     mask_mode: str = "none") -> int:
     """Append up to `limit` seeds supported by three training views. Return the number added."""
     entries = [dataset.images[i] for i in train_indices]
     points = dataset.initial_points
@@ -54,9 +60,16 @@ def seed_from_stereo(dataset: ColmapDataset, train_indices: Sequence[int], limit
     def image(index):
         return np.rint(load_colmap_image(entries[index], dataset.image_dir, *size) * 255).astype(np.uint8)
 
-    def rectify(index, rotation, projection, axis):
+    @cache
+    def mask(index):
+        return load_training_mask(entries[index], dataset.image_dir, size[0], size[1],
+                                  mask_mode)
+
+    def rectify(index, rotation, projection, axis, is_mask=False):
         maps = cv2.initUndistortRectifyMap(intrinsics[index], None, rotation, projection, size, cv2.CV_32FC1)
-        return cv2.remap(image(index), *maps, cv2.INTER_LINEAR).swapaxes(0, axis)  # SGBM searches along rows.
+        source = mask(index) if is_mask else image(index)
+        interpolation = cv2.INTER_NEAREST if is_mask else cv2.INTER_LINEAR
+        return cv2.remap(source, *maps, interpolation).swapaxes(0, axis)
 
     def triangulate(anchor):
         offsets = (centers - centers[anchor]) @ rotations[anchor].T
@@ -76,8 +89,11 @@ def seed_from_stereo(dataset: ColmapDataset, train_indices: Sequence[int], limit
         axis = np.argmax(abs(pb[:2, 3]))
         if not np.isfinite(pa).all() or not np.isfinite(pb).all() or pb[axis, 3] >= 0:
             return None
-        left, right = rectify(a, ra, pa, axis), rectify(b, rb, pb, axis)
-        u, v, d = _matched_pixels(left, right)
+        left = rectify(a, ra, pa, axis)
+        right = rectify(b, rb, pb, axis)
+        left_mask = rectify(a, ra, pa, axis, is_mask=True) if mask_mode != "none" else None
+        right_mask = rectify(b, rb, pb, axis, is_mask=True) if mask_mode != "none" else None
+        u, v, d = _matched_pixels(left, right, left_mask, right_mask)
         z = -pb[axis, 3] / d
         x, y = (u, v) if axis == 0 else (v, u)
         rectified = np.stack([(x - pa[0, 2]) * z / pa[0, 0], (y - pa[1, 2]) * z / pa[1, 1], z], axis=1)
@@ -89,7 +105,10 @@ def seed_from_stereo(dataset: ColmapDataset, train_indices: Sequence[int], limit
         seen = (third[:, 2] > 0) & (uv > 0).all(axis=1) & (uv < np.subtract(size, 1)).all(axis=1) & (z < 20 * extent)
         tx, ty = uv[seen].astype(int).T
         rgb = left[v, u]
-        seen[seen] = np.mean(abs(image(check)[ty, tx].astype(np.float32) - rgb[seen]), axis=1) < 18
+        consistent = np.mean(abs(image(check)[ty, tx].astype(np.float32) - rgb[seen]), axis=1) < 18
+        if mask_mode != "none":
+            consistent &= mask(check)[ty, tx] >= 0.99
+        seen[seen] = consistent
         return world[seen], rgb[seen], z[seen] * 1.5 / pa[0, 0]
 
     anchors = np.linspace(0, len(entries) - 1, min(28, len(entries)), dtype=int)

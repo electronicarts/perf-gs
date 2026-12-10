@@ -24,6 +24,10 @@ def validate_training_config(args: argparse.Namespace, *, n_cams: int, n_train: 
     """
     mode = DensificationMode(args.densify_mode)
 
+    if args.mask_mode != "none" and args.w_alpha > 0:
+        raise ConfigError("--w-alpha cannot be combined with --mask-mode: "
+                          "masking uses the target alpha channel. Set --w-alpha 0.")
+
     if args.iters < 1 and not (args.preset == "quality+" and args.iters == 0):
         raise ConfigError(f"--iters must be >= 1, got {args.iters}.")
     if args.max_splats < 1:

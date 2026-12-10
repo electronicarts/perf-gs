@@ -10,6 +10,7 @@ from trainer.backend.compute.gpu import CommandRecorder
 from trainer.backend.compute.kernels import KernelLibrary
 from trainer.backend.compute.passes import ComputePass
 from trainer.backend.memory.buffers import LossResources
+from trainer.backend.render.targets import TargetImages
 from trainer.config.config import LossConfig
 
 
@@ -77,3 +78,19 @@ class ImageLoss(ComputePass):
                     w_alpha=config.alpha_weight,
                     lambda_l2=config.l2_weight,
                     **stbn_kwargs)
+
+
+class MaskedImageLoss(ImageLoss):
+    """Image loss with per-view mask normalization."""
+
+    def __init__(self, commands: CommandRecorder, kernels: KernelLibrary, *,
+                 resources: LossResources, width: int, height: int,
+                 config: LossConfig, targets: TargetImages) -> None:
+        super().__init__(commands, kernels, resources=resources, width=width,
+                         height=height, config=config)
+        self._targets = targets
+
+    def record(self, *, rendered: spy.Texture, target: spy.Texture, stbn_kwargs: dict) -> None:
+        args = dict(stbn_kwargs, mask_segments=int(self.config.mask_segments),
+                    mask_scale=self._targets.mask_scale, segment_scale=self._targets.segment_scale)
+        super().record(rendered=rendered, target=target, stbn_kwargs=args)

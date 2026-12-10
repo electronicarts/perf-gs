@@ -14,7 +14,7 @@ import numpy as np
 from PIL import Image
 
 from trainer.backend.memory.budget import allocated_bytes
-from trainer.common.metrics import psnr as psnr_image, ssim as ssim_image
+from trainer.common.metrics import masked_psnr, masked_ssim, psnr as psnr_image, ssim as ssim_image
 from trainer.frontend.run_control import Checkpoint, uninterrupted
 
 if TYPE_CHECKING:
@@ -166,6 +166,7 @@ def evaluate_test_views(
     *,
     render_dir: Path | None,
     with_lpips: bool = False,
+    mask_enabled: bool = False,
     progress: Callable[[int, int], None] = lambda _d, _t: None,
     checkpoint: Checkpoint = uninterrupted,
 ) -> tuple[list[dict], dict]:
@@ -191,19 +192,24 @@ def evaluate_test_views(
         image = pipeline.read_output_image()
         rendered = np.clip(image[..., :3], 0.0, 1.0)
         target = targets_srgb[cam_i][..., :3]
+        valid = (targets_srgb[cam_i][..., 3] >= 0.99
+                 if mask_enabled and targets_srgb[cam_i].shape[-1] >= 4 else None)
 
         record = {
             "cam_idx": int(cam_i),
             "image_name": entry.image_name,
-            "psnr_srgb": psnr_image(rendered, target),
-            "ssim_srgb": ssim_image(rendered, target),
+            "psnr_srgb": (masked_psnr(rendered, target, valid)
+                          if valid is not None else psnr_image(rendered, target)),
+            "ssim_srgb": (masked_ssim(rendered, target, valid)
+                          if valid is not None else ssim_image(rendered, target)),
             "height": int(rendered.shape[0]),
             "width": int(rendered.shape[1]),
             **_overdraw(pipeline, image[..., 3]),
         }
         # Same float render as PSNR/SSIM, so all three metrics describe one image.
-        record["lpips"] = (perceptual.lpips(rendered, target)
-                                if lpips_ready else None)
+        lpips_render = rendered if valid is None else np.where(valid[..., None], rendered, target)
+        record["lpips"] = (perceptual.lpips(lpips_render, target)
+                                if lpips_ready and (valid is None or valid.any()) else None)
         if render_dir is not None:
             name = f"cam_{cam_i:04d}.png"
             Image.fromarray((rendered * 255.0 + 0.5).astype(np.uint8),
@@ -233,6 +239,7 @@ def evaluate_test_views(
         "overdraw": {key: _mean(key) for key in
                      ("walk_mean", "walk_p99", "tile_pairs", "early_out_fraction")},
         "n_test_views": len(per_view),
+        "n_metric_views": sum(r["psnr_srgb"] is not None for r in per_view),
         "n_lpips_views": sum(1 for r in per_view
                              if r.get("lpips") is not None),
         "renders_dir": (str(render_dir) if render_dir is not None else None),

@@ -80,6 +80,15 @@ class Rasterizer(ComputePass):
             label="camera_data",
         )
         self.sorted_values = sort.resources.values
+        self._device = device
+        self._masking_enabled = kernels.has_define("MASKING_ENABLED")
+        self._tile_mask_buffer = None
+        self._mask_args = (dict(tile_mask=raster.bucket_count.storage, mask_enabled=0,
+                                num_tiles_x=num_tiles_x) if self._masking_enabled else {})
+
+    @property
+    def masking_enabled(self) -> bool:
+        return self._masking_enabled
 
     @property
     def num_tiles(self) -> int:
@@ -97,12 +106,34 @@ class Rasterizer(ComputePass):
         data[34:36] = COS4_SRGB_EXPONENT * self.natural_vignetting, 0.0
         self.camera_buffer.copy_from_numpy(np.ascontiguousarray(data.view(np.uint8)))
 
+    def create_tile_mask(self, tile_mask: np.ndarray) -> spy.Buffer:
+        values = np.ascontiguousarray(tile_mask, dtype=np.uint32).reshape(-1)
+        if values.shape != (self.num_tiles,):
+            raise ValueError(f"tile mask shape {values.shape} != ({self.num_tiles},)")
+        buffer = self._device.create_buffer(
+            size=values.nbytes, usage=spy.BufferUsage.shader_resource,
+            label="tile_mask")
+        buffer.copy_from_numpy(values)
+        return buffer
+
+    def set_tile_mask(self, tile_mask: spy.Buffer | None) -> None:
+        if not self._masking_enabled:
+            if tile_mask is not None:
+                raise ValueError("Tile masks require the masking shader specialization")
+            return
+        if tile_mask is self._tile_mask_buffer:
+            return
+        self._tile_mask_buffer = tile_mask
+        self._mask_args = dict(
+            tile_mask=tile_mask if tile_mask is not None else self.raster.bucket_count.storage,
+            mask_enabled=int(tile_mask is not None), num_tiles_x=self.num_tiles_x)
+
     def record(self, camera: Camera, contextual: IterationContextualVariables) -> None:
         self.upload_camera(camera)
         k, r = self._k, self.raster
         primitive, config = self._primitive, self.config
         num_tiles, capacity = self.num_tiles, self._capacity
-
+        mask_args = self._mask_args
         with self._marker_group("clear"):
             self._dispatch(k.clear_textures, "clear_textures",
                 thread_count=[self.width, self.height, 1],
@@ -151,7 +182,8 @@ class Rasterizer(ComputePass):
                 mip_enabled=1 if config.mip_enabled else 0,
                 kernel_size=config.kernel_size,
                 z_near=config.z_near_cull,
-                max_splats=capacity)
+                max_splats=capacity,
+                **mask_args)
 
         if self._sh is not None:
             with self._marker_group("sh_forward"):
@@ -197,7 +229,8 @@ class Rasterizer(ComputePass):
                 pair_total=pair_count.storage,
                 tile_keys=pairs.keys_lo.storage,
                 values=pairs.values.storage,
-                max_sort_pairs=pairs.capacity)
+                max_sort_pairs=pairs.capacity,
+                **mask_args)
 
         with self._marker_group("radix_sort"):
             # Pairs arrive front to back, so the stable sort only needs the tile index's bits.

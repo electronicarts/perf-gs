@@ -36,6 +36,8 @@ class TargetImages:
         self.height = height
         self.active: spy.Texture = owned
         self._pending: np.ndarray | None = None
+        self.mask_scale = 1.0
+        self.segment_scale = 1.0
         self._structure: spy.Texture | None = None
 
     def set_image(self, rgb: np.ndarray) -> None:
@@ -70,8 +72,15 @@ class TargetImages:
         """A new target texture from ``(H, W, 3)`` RGB or ``(H, W, 4)`` RGBA."""
         return self.upload(self.pack(image))
 
-    def select(self, target: spy.Texture | np.ndarray) -> None:
+    def select(self, target: spy.Texture | np.ndarray, *, mask_scale: float = 1.0,
+               segment_scale: float = 1.0) -> None:
         """Bind a pre-uploaded texture, or stream a packed image with the next loss."""
+        self.mask_scale = float(mask_scale)
+        self.segment_scale = float(segment_scale)
+        self.select_unmasked(target)
+
+    def select_unmasked(self, target: spy.Texture | np.ndarray) -> None:
+        """Select an image without changing mask normalization."""
         if isinstance(target, np.ndarray):
             self._pending = target
             self.active = self._owned

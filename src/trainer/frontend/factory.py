@@ -31,6 +31,8 @@ def shader_defines(spec: ShaderSpecialization) -> dict[str, str] | None:
         defines["STBN_ENABLED"] = "1"
     if spec.stbn_staged_fraction > 0.0:
         defines["STBN_MAX_TILE_PIXELS"] = f"{pixels_per_tile(spec.stbn_staged_fraction)}u"
+    if spec.masking_enabled:
+        defines["MASKING_ENABLED"] = "1"
     if spec.adam_bf16:
         defines["ADAM_MOMENTS_BF16"] = "1"
     if spec.splat_kernel is not SplatKernel.GAUSSIAN:

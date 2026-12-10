@@ -12,7 +12,7 @@ import numpy as np
 from trainer.data.colmap import _find_sparse_dir, _parse_cameras_bin, _parse_images_bin
 
 
-def _sample_tracks(features, intrinsics, image):
+def _sample_tracks(features, intrinsics, image, mask=None):
     xy, ids = features["xy"], features["id"]
     size = np.array([intrinsics["width"], intrinsics["height"]])
     center = [intrinsics["cx"], intrinsics["cy"]]
@@ -30,11 +30,29 @@ def _sample_tracks(features, intrinsics, image):
     kernel = np.array([1, 2, 1, 2, 4, 2, 1, 2, 1], np.float32)
     luma = np.array([.2126, .7152, .0722], np.float32)
     intensities = []
-    # OpenCV remap addresses fewer than 32767 output rows at a time.
-    for indices in np.array_split(active, (len(active) + 15999) // 16000):
-        uv = pixels[indices, None, :] + offsets
-        rgb = cv2.remap(image, uv[:, :, 0], uv[:, :, 1], cv2.INTER_LINEAR)
-        intensities.append(((rgb[..., :3] @ luma) @ kernel) / 16)
+    chunks = np.array_split(active, (len(active) + 15999) // 16000)
+    if mask is None:
+        for indices in chunks:
+            uv = pixels[indices, None, :] + offsets
+            rgb = cv2.remap(image, uv[:, :, 0], uv[:, :, 1], cv2.INTER_LINEAR)
+            intensities.append(((rgb[..., :3] @ luma) @ kernel) / 16)
+    else:
+        valid_mask = (mask >= 0.99).astype(np.float32)
+        sampled_indices = []
+        # OpenCV remap addresses fewer than 32767 output rows at a time.
+        for indices in chunks:
+            uv = pixels[indices, None, :] + offsets
+            support = cv2.remap(valid_mask, uv[:, :, 0], uv[:, :, 1], cv2.INTER_LINEAR)
+            keep = np.all(support >= 1.0 - 1e-6, axis=1)
+            indices, uv = indices[keep], uv[keep]
+            if not len(indices):
+                continue
+            rgb = cv2.remap(image, uv[:, :, 0], uv[:, :, 1], cv2.INTER_LINEAR)
+            sampled_indices.append(indices)
+            intensities.append(((rgb[..., :3] @ luma) @ kernel) / 16)
+        if not sampled_indices:
+            return ids[:0], log_gain[:0], np.empty(0)
+        active = np.concatenate(sampled_indices)
     intensity = np.concatenate(intensities)
     good = (intensity > .06) & (intensity < .93)
     kept = active[good]
@@ -59,7 +77,8 @@ def _contrasts(first, second, rng):
     return x[usable], (values[high] - values[low])[usable]
 
 
-def fit_lens_strength(scene_dir: Path, train_images: dict[str, int], targets) -> tuple[float, int]:
+def fit_lens_strength(scene_dir: Path, train_images: dict[str, int], targets, *,
+                      use_mask: bool = False) -> tuple[float, int]:
     """Return the dimensionless strength and fit support, using native float sRGB targets."""
     sparse, fmt = _find_sparse_dir(scene_dir)
     if fmt != "bin" or not (sparse / "images.bin").is_file():
@@ -73,7 +92,10 @@ def fit_lens_strength(scene_dir: Path, train_images: dict[str, int], targets) ->
         return 0., 0
     intrinsics = cameras[sensors.pop()]
     tracks = {r["name"]: r["tracks"] for r in records if "tracks" in r}
-    views = [_sample_tracks(tracks[n], intrinsics, targets[train_images[n]]) for n in samples if n in tracks]
+    views = [_sample_tracks(
+        tracks[n], intrinsics, targets[train_images[n]],
+        targets[train_images[n]][..., 3] if use_mask else None,
+    ) for n in samples if n in tracks]
     rng = np.random.default_rng(872)
     pairs = [pair for a, b in combinations(views, 2) if (pair := _contrasts(a, b, rng)) is not None]
     if not pairs:

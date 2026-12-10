@@ -27,7 +27,7 @@ from trainer.backend.memory.primitive_io import PrimitiveIO, gaussian_records
 from trainer.backend.optimize.adam import AdamOptimizer
 from trainer.backend.optimize.regularization import Regularizer
 from trainer.backend.render.backward import RasterBackward
-from trainer.backend.render.losses import ImageLoss
+from trainer.backend.render.losses import ImageLoss, MaskedImageLoss
 from trainer.backend.render.mip_filter import MipFilter
 from trainer.backend.render.ppisp import Ppisp
 from trainer.backend.render.rasterizer import Rasterizer
@@ -124,6 +124,8 @@ class TrainingPipeline:
             raster_config = replace(raster_config, cluster_cull=False)
         self.raster_config = raster_config
         self.loss_config = loss_config or LossConfig()
+        if not viewer_only and self.loss_config.mask_enabled != self.kernels.has_define("MASKING_ENABLED"):
+            raise ValueError("Loss mask mode and MASKING_ENABLED shader specialization disagree")
         self.regularization_config = regularization_config or RegularizationConfig()
         rest = (initial_state or {}).get("features_rest")
         if appearance_config is None and rest is not None and "active_sh_degree" in initial_state:
@@ -195,8 +197,9 @@ class TrainingPipeline:
         visible = b.raster.cluster_visible
         self.targets = TargetImages(self.device, commands, b.loss.target_image,
                                     self.width, self.height)
-        self.loss = ImageLoss(commands, kernels, resources=b.loss, width=self.width,
-                              height=self.height, config=self.loss_config)
+        loss_args = dict(resources=b.loss, width=self.width, height=self.height, config=self.loss_config)
+        self.loss = (MaskedImageLoss(commands, kernels, targets=self.targets, **loss_args)
+                     if self.loss_config.mask_enabled else ImageLoss(commands, kernels, **loss_args))
         if b.ppisp is not None:
             self.ppisp = Ppisp(commands, kernels, resources=b.ppisp, width=self.width,
                               height=self.height, views=self._ppisp_views)
@@ -383,6 +386,8 @@ class TrainingPipeline:
         self.record_forward(camera, contextual)
 
     def render(self, camera: Camera) -> None:
+        if self.rasterizer.masking_enabled:
+            self.rasterizer.set_tile_mask(None)
         with self.commands.recording("render"):
             self.rasterize(camera)
         self.runtime.wait_for_idle()

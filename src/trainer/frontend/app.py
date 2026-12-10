@@ -136,6 +136,7 @@ class TrainingApplication:
         self.viewer: ViewerSession | None = None
         self.error_log: ErrorLog | None = None
         self.target_textures: dict[int, Any] = {}
+        self.target_mask_tiles: dict[int, Any] = {}
         self.structure_textures: dict[int, Any] = {}
         self._stream_targets = False
         self._memory_summary: dict = {}
@@ -176,7 +177,8 @@ class TrainingApplication:
             start = time.perf_counter()
             from trainer.data.lens_calibration import fit_lens_strength
             indices = {scene.colmapScene.images[i].image_name: i for i in scene.train_indices}
-            strength, count = fit_lens_strength(Path(scene_dir), indices, self.targets.srgb)
+            strength, count = fit_lens_strength(Path(scene_dir), indices, self.targets.srgb,
+                                                use_mask=self._config.loss.mask_enabled)
             self.args.lens_strength = strength
             self._write_resolved_config()
             print("[auto-lens] " + json.dumps(dict(beta=strength, fit_contrasts=count,
@@ -259,6 +261,7 @@ class TrainingApplication:
         self.pipeline = None
         self.targets = None
         self.target_textures = {}
+        self.target_mask_tiles = {}
         self.structure_textures = {}
         self.scene_context = None
         self.config = None              # re-resolved by _prepare_scene
@@ -306,6 +309,7 @@ class TrainingApplication:
                     train_wall_s=result.wall_time_seconds,
                     completed_iters=result.iterations,
                     t_start=result.started_at,
+                    mask_enabled=self._config.loss.mask_enabled,
                     psnr_curve=result.psnr_curve,
                 )
         except RunStopped:
@@ -360,6 +364,8 @@ class TrainingApplication:
                     image.memory_usage.device for image in self.target_textures.values() if isinstance(image, spy.Texture)),
                 "structure_fields_bytes": sum(
                     field.memory_usage.device for field in self.structure_textures.values() if isinstance(field, spy.Texture)),
+                "tile_masks_bytes": sum(
+                    mask.memory_usage.device for mask in self.target_mask_tiles.values() if mask is not None),
             }
         print(f"[memory] peak sort pairs {peak_pairs:,} of "
               f"{pipeline.max_sort_pairs:,}; pipeline buffers {owned / GIB:.2f} GiB{vram}")
@@ -387,7 +393,8 @@ class TrainingApplication:
             scene=scene.colmapScene,
             width=scene.width,
             height=scene.height,
-            use_alpha=self.args.w_alpha > 0,
+            use_alpha=self.args.w_alpha > 0 or self.args.mask_mode != "none",
+            mask_mode=self.args.mask_mode,
         )
         if self.args.write_ground_truths:
             self.targets.write_ground_truths(self.paths.cameras)
@@ -432,6 +439,9 @@ class TrainingApplication:
         target_bytes = 0 if self._stream_targets else (
             len(scene.train_indices) * scene.width * scene.height
             * (4 + (8 if structure else 0)))
+        mask_bytes = (sum(self._targets.mask_tiles[i].nbytes for i in scene.train_indices
+                          if not self._targets.mask_tiles[i].all())
+                      if args.mask_mode == "ignore" else 0)
         ppisp_view_count = len(scene.train_indices) if self._config.ppisp else 0
 
         def cost(capacity: int) -> int:
@@ -442,7 +452,7 @@ class TrainingApplication:
                 ppisp_view_count=ppisp_view_count, **shape)
             if not args.no_viewer:
                 total += estimate_pipeline_bytes(module, viewer_only=True, **shape)
-            return total + target_bytes
+            return total + target_bytes + mask_bytes
 
         requested = args.max_splats
         available = available_bytes(args.vram_budget_gib, self.device.info.adapter_name)
@@ -490,6 +500,11 @@ class TrainingApplication:
                 i: pipeline.targets.upload(packed)
                 for i, packed in zip(indices, packed_targets)
             }
+        self.target_mask_tiles = ({
+            i: (None if self.targets.mask_tiles[i].all() else
+                pipeline.rasterizer.create_tile_mask(self.targets.mask_tiles[i]))
+            for i in indices
+        } if self.targets.mask_tiles else {})
 
         self.structure_textures = self._structure_fields()
 
@@ -597,6 +612,7 @@ class TrainingApplication:
             runtime=self._training_runtime,
             config=self._config,
             target_textures=self.target_textures,
+            target_mask_tiles=self.target_mask_tiles,
             structure_textures=self.structure_textures,
             learning_rate_scheduler=self._learning_rate_schedule, # THis should not be an individual attribute
             extinction_hardness_scheduler=self.extinction_hardness_schedule, # same for this
@@ -678,16 +694,18 @@ class TrainingApplication:
                 sceneContext.test_indices, self._targets.srgb,
                 render_dir=renders_dir,
                 with_lpips=bool(getattr(self.args, "eval_lpips", False)),
+                mask_enabled=self._config.loss.mask_enabled,
                 progress=lambda done, total: self._publish_finalize(
                     f"held-out view {done}/{total}", 0.05 + 0.5 * done / max(total, 1)),
                 checkpoint=self._training_runtime.viewer.checkpoint,
             )
-            psnr = quality.get("psnr_srgb") or 0.0
+            psnr = quality.get("psnr_srgb")
             count = self._pipeline.primitives.count()
         else:
             psnr, count = eval_test_psnr_srgb(
                 self._pipeline, sceneContext.colmapScene,
                 sceneContext.test_indices, self._targets.srgb,
+                mask_enabled=self._config.loss.mask_enabled,
                 checkpoint=self._training_runtime.viewer.checkpoint)
 
         self._training_runtime.viewer.checkpoint()
@@ -700,6 +718,10 @@ class TrainingApplication:
                 "psnr_srgb": psnr,
                 "n_gaussians": count,
                 "n_test_cams": len(sceneContext.test_indices),
+                "n_metric_cams": sum(
+                    not self._config.loss.mask_enabled or
+                    bool((self._targets.srgb[i][..., 3] >= 0.99).any())
+                    for i in sceneContext.test_indices),
                 "train_wall_s": result.wall_time_seconds,
                 # These separate the loop's own cost from the cost of observing it.
                 "train_active_s": active_s,
@@ -709,7 +731,8 @@ class TrainingApplication:
                 **self._memory_summary,
             }, indent=2))
 
-            print(f"[final-test-psnr] TEST PSNR sRGB = {psnr:.3f} dB over "
+            psnr_text = f"{psnr:.3f}" if psnr is not None else "n/a"
+            print(f"[final-test-psnr] TEST PSNR sRGB = {psnr_text} dB over "
                   f"{len(sceneContext.test_indices)} held-out cams  (n_gaussians={count})")
 
         if want_report:
@@ -743,8 +766,11 @@ class TrainingApplication:
                 report["stage_timing"] = result.stage_timing.summary()
             path = run_report_module.write_run_report(report, self.paths.root)
             fps = render.get("fps")
+            psnr_text = f"{psnr:.3f}" if psnr is not None else "n/a"
+            ssim = quality.get("ssim_srgb")
+            ssim_text = f"{ssim:.4f}" if ssim is not None else "n/a"
             print(f"[run-report] {len(per_view)} held-out views  "
-                  f"psnr={psnr:.3f} dB  ssim={quality.get('ssim_srgb') or 0.0:.4f}  "
+                  f"psnr={psnr_text} dB  ssim={ssim_text}  "
                   f"active={active_s:.1f}s (wall {result.wall_time_seconds:.1f}s, "
                   f"observation {result.observation_seconds:.1f}s)  "
                   f"n_g={count}"
@@ -809,6 +835,7 @@ class TrainingLoop:
         runtime: TrainingRuntime,
         config: RunConfig,
         target_textures: dict[int, Any],
+        target_mask_tiles: dict[int, Any] | None = None,
         structure_textures: dict[int, Any],
         learning_rate_scheduler: LearningRateSchedule,
         extinction_hardness_scheduler: ExtinctionHardnessSchedule | None = None,
@@ -823,6 +850,8 @@ class TrainingLoop:
         self.densify_config = config.densify
         self.ppisp_enabled = config.ppisp
         self.target_textures = target_textures
+        self.target_mask_tiles = target_mask_tiles or {}
+        self.mask_mode = config.loss.mask_mode
         self.structure_textures = structure_textures
         self.learning_rates = learning_rate_scheduler
         self.extinction_hardness_schedule: ExtinctionHardnessSchedule | None = extinction_hardness_scheduler
@@ -958,7 +987,10 @@ class TrainingLoop:
         if not monitor.due(step):
             return False
         score, _ = eval_test_psnr_srgb(self.runtime.pipeline, self.scene.colmapScene, monitor.cameras,
-                                       self.targets.srgb, checkpoint=self.runtime.viewer.checkpoint)
+                                       self.targets.srgb, mask_enabled=self._config.loss.mask_enabled,
+                                       checkpoint=self.runtime.viewer.checkpoint)
+        if score is None:
+            raise ValueError("Convergence cannot be measured: all probe masks are empty.")
         plateau = monitor.observe(score)
         self.runtime.artifacts.log_json.write(json.dumps({
             "event": "convergence_probe", "iter": step, "train_psnr_srgb": score,
@@ -1003,7 +1035,16 @@ class TrainingLoop:
         )
 
     def _prepare_iteration(self, context: IterationContext) -> None:
-        self.runtime.pipeline.targets.select(self.target_textures[context.camera_index])
+        pipeline = self.runtime.pipeline
+        camera_index = context.camera_index
+        if self.mask_mode == "none":
+            pipeline.targets.select_unmasked(self.target_textures[camera_index])
+        else:
+            pipeline.targets.select(self.target_textures[camera_index],
+                                    mask_scale=self.targets.mask_scales[camera_index],
+                                    segment_scale=self.targets.segment_scales[camera_index])
+            if self.mask_mode == "ignore":
+                pipeline.rasterizer.set_tile_mask(self.target_mask_tiles[camera_index])
 
         if context.step_number == 1:
             print(f"[determinism] iter 1 cam_idx={context.camera_index} (should match across same-seed runs)")
@@ -1083,7 +1124,7 @@ class TrainingLoop:
             ok, self.gaussian_count = self.runtime.reporter.report_iteration(
                 context=context,
                 pipeline=self.runtime.pipeline,
-                target=self.targets.srgb[context.camera_index][..., :3],
+                target=self.targets.srgb[context.camera_index],
                 current_count=self.gaussian_count,
             )
             if not ok:
@@ -1137,8 +1178,13 @@ class TrainingLoop:
             self.scene.colmapScene,
             self.scene.test_indices,
             self.targets.srgb,
+            mask_enabled=self._config.loss.mask_enabled,
             checkpoint=self.runtime.viewer.checkpoint,
         )
+        if psnr is None:
+            self.eval_time_total += time.time() - started
+            print("[psnr-curve] no valid pixels in evaluation views")
+            return
         record = {
             "iter": context.step_number,
             "psnr_srgb": psnr,
@@ -1173,6 +1219,7 @@ class TrainingLoop:
                     eval_time_total=self.eval_time_total,
                     eval_holdout=bool(self.args.eval_holdout),
                     with_lpips=bool(getattr(self.args, "eval_lpips", False)),
+                    mask_enabled=self._config.loss.mask_enabled,
                     progress=lambda done, total: state.set_progress(
                         "Evaluating every camera",
                         (done / total) if total else None,

@@ -20,6 +20,7 @@ NOTICE_TTL_S = 6.0
 MAX_NOTICES = 3
 # Loss samples kept for the graph: a window of --log-every ticks, not of iterations.
 LOSS_HISTORY = 240
+BATCH_PAGE_SIZE = 8
 
 
 class DatasetState(StrEnum):
@@ -528,6 +529,21 @@ class Snapshot:
         }.get(self.primary_action, "")
 
 
+@dataclass(frozen=True)
+class BatchItem:
+    id: int
+    label: str
+
+
+@dataclass(frozen=True)
+class BatchView:
+    lines: tuple[str, ...] = ()
+    pending: int = 0
+    active: bool = False
+    items: tuple[BatchItem, ...] = ()
+    page: int = 0
+
+
 class Session:
     """Locked state shared by the render thread and the orchestrator.
 
@@ -544,6 +560,7 @@ class Session:
         self._dropped: str | None = None
         self._command: str | None = None
         self._snap = Snapshot(mode=mode)
+        self._batch = BatchView()
         self._paused_run: tuple[TrainingState, Activity] | None = None
         # Editable parameters are user input, not published state, hence their own store.
         self.setup = setup if setup is not None else TrainingSetup()
@@ -618,6 +635,23 @@ class Session:
     def show_next_run_setup(self, shown: bool) -> None:
         with self._lock:
             self._snap = replace(self._snap, next_run_setup=shown)
+
+    def set_batch(self, lines: tuple[str, ...], pending: int, active: bool,
+                  items: tuple[BatchItem, ...] = ()) -> None:
+        with self._lock:
+            last_page = max(0, (len(items) - 1) // BATCH_PAGE_SIZE)
+            self._batch = BatchView(lines, pending, active, items,
+                                    min(self._batch.page, last_page))
+
+    def change_batch_page(self, delta: int) -> None:
+        with self._lock:
+            last_page = max(0, (len(self._batch.items) - 1) // BATCH_PAGE_SIZE)
+            page = min(last_page, max(0, self._batch.page + delta))
+            self._batch = replace(self._batch, page=page)
+
+    def batch_snapshot(self) -> BatchView:
+        with self._lock:
+            return self._batch
 
     def toggle_config_detail(self, shown: bool) -> None:
         with self._lock:
@@ -881,10 +915,50 @@ class View:
     def __init__(self, session: Session) -> None:
         self.session = session
         self.snap = session.snapshot()
+        self.batch = session.batch_snapshot() if self.snap.hub else BatchView()
 
     def sample(self) -> Snapshot:
         self.snap = self.session.snapshot()
+        if self.snap.hub:
+            self.batch = self.session.batch_snapshot()
         return self.snap
+
+    @property
+    def batch_lines(self) -> tuple[str, ...]:
+        return self.batch.lines
+
+    @property
+    def batch_pending(self) -> int:
+        return self.batch.pending
+
+    @property
+    def batch_active(self) -> bool:
+        return self.batch.active
+
+    @property
+    def can_add_batch(self) -> bool:
+        return self.snap.show_run_settings and not self.batch.active and not self.snap.busy
+
+    @property
+    def can_start_batch(self) -> bool:
+        return (self.snap.hub and self.batch.pending > 0 and not self.batch.active
+                and not self.snap.busy and not self.snap.training_live and self.snap.confirm is None)
+
+    @property
+    def can_drop(self) -> bool:
+        return self.snap.can_drop and not self.batch.active
+
+    @property
+    def show_run_settings(self) -> bool:
+        return self.snap.show_run_settings and not self.batch.active
+
+    @property
+    def can_start_training(self) -> bool:
+        return self.snap.can_start_training and not self.batch.active
+
+    @property
+    def can_restart_training(self) -> bool:
+        return self.snap.can_restart_training and not self.batch.active
 
     def __getattr__(self, name: str):
         return getattr(self.snap, name)

@@ -23,6 +23,7 @@ from trainer.frontend.settings import (
     group_settings,
 )
 from trainer.frontend.viewer.session import (
+    BATCH_PAGE_SIZE,
     KIND_IMAGES,
     KIND_NONE,
     MATCHERS,
@@ -76,6 +77,11 @@ class Actions:
     pause: Callable[[], None] = lambda: None
     resume: Callable[[], None] = lambda: None
     stop: Callable[[], None] = lambda: None
+    add_batch: Callable[[], None] = lambda: None
+    start_batch: Callable[[], None] = lambda: None
+    clear_batch: Callable[[], None] = lambda: None
+    remove_batch: Callable[[int], None] = lambda _id: None
+    change_batch_page: Callable[[int], None] = lambda _delta: None
     # result
     export: Callable[[], None] = lambda: None
     reveal_export: Callable[[], None] | None = None
@@ -241,6 +247,50 @@ def _training_idle(panel: Panel, view: View, actions: Actions) -> None:
                  visible=lambda: idle() and not view.has_result)
 
 
+def batch_section(panel: Panel, view: View, actions: Actions) -> None:
+    def item_at(slot: int):
+        index = view.batch.page * BATCH_PAGE_SIZE + slot
+        return view.batch.items[index] if index < len(view.batch.items) else None
+
+    def remove(slot: int) -> None:
+        item = item_at(slot)
+        if item is not None:
+            actions.remove_batch(item.id)
+
+    def showing_items() -> bool:
+        return not view.training_live and not view.batch_active
+
+    with panel.section("BATCH QUEUE", visible=lambda: view.show_run_settings or bool(view.batch_lines)):
+        panel.button("Add to queue", actions.add_batch, enabled=lambda: view.can_add_batch,
+                     visible=lambda: view.show_run_settings)
+        panel.text(lambda: f"{view.batch_pending} pending" + (" · running" if view.batch_active else ""),
+                   visible=lambda: bool(view.batch_lines))
+        for slot in range(BATCH_PAGE_SIZE):
+            panel.text(lambda i=slot: item_at(i).label if item_at(i) else "",
+                       visible=lambda i=slot: showing_items() and item_at(i) is not None)
+            panel.button("X", lambda i=slot: remove(i),
+                         enabled=lambda: not view.busy and view.confirm is None,
+                         visible=lambda i=slot: showing_items() and item_at(i) is not None)
+        note(panel, "Click X below an entry to remove it; exported files are kept.", lines=2,
+             visible=lambda: bool(view.batch.items) and showing_items())
+        panel.text(lambda: f"Page {view.batch.page + 1} / "
+                   f"{(len(view.batch.items) + BATCH_PAGE_SIZE - 1) // BATCH_PAGE_SIZE}",
+                   visible=lambda: len(view.batch.items) > BATCH_PAGE_SIZE and showing_items())
+        panel.button("Previous queue page", lambda: actions.change_batch_page(-1),
+                     enabled=lambda: view.batch.page > 0,
+                     visible=lambda: len(view.batch.items) > BATCH_PAGE_SIZE and showing_items())
+        panel.button("Next queue page", lambda: actions.change_batch_page(1),
+                     enabled=lambda: (view.batch.page + 1) * BATCH_PAGE_SIZE < len(view.batch.items),
+                     visible=lambda: len(view.batch.items) > BATCH_PAGE_SIZE and showing_items())
+        panel.button("Start queue", actions.start_batch, enabled=lambda: view.can_start_batch,
+                     visible=lambda: bool(view.batch_lines) and not view.batch_active)
+        panel.button("Clear queue", actions.clear_batch,
+                     enabled=lambda: not view.busy and not view.training_live and view.confirm is None,
+                     visible=lambda: bool(view.batch_lines) and not view.batch_active)
+        confirm_block(panel, view, "batch", on_confirm=actions.confirm,
+                      on_alt=actions.confirm_alt, on_cancel=actions.cancel)
+
+
 def _training_live(panel: Panel, view: View, actions: Actions) -> None:
     """INITIALIZING through FINALIZING: the complete run status in one block."""
     def live() -> bool:
@@ -330,7 +380,8 @@ def _retrain_button(panel: Panel, view: View, actions: Actions, *, visible: Call
 def result_section(panel: Panel, view: View, actions: Actions) -> None:
     """Save the finished model, train again, or choose a new dataset."""
     def finished() -> bool:
-        return view.has_result and not view.training_live and not view.next_run_setup and view.confirm is None
+        return (view.has_result and not view.training_live and not view.batch_active
+                and not view.next_run_setup and view.confirm is None)
 
     panel.text(lambda: section_summary(view.result.summary(), view.result.quality()),
                lines=2, visible=finished)

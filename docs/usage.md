@@ -75,6 +75,24 @@ python -m trainer.frontend.app --hub
 
 The hub reuses the cameras and original point cloud from the preview. Each run builds its training split and stereo seeds, and the diagnostics log records setup time.
 
+### Batch training
+
+In the hub, load a COLMAP scene, choose its preset and settings, then click **Add to queue**. Repeat with other presets or scenes and click **Start queue**. Each entry keeps the settings it had when added. Click the **X** below an entry to remove it from the queue; this does not delete exported files. Use the page buttons to reach entries in longer queues. The queue runs sequentially and saves each model under `outputs/train/batch-*/`; the queue and Diagnostics show its status. **Stop** ends the current run and leaves the remaining entries pending. The queue is kept for the current hub session only.
+
+A failed training run does not stop the remaining entries. If training ends early with a partial model, or export fails, the queue stops so the model in memory can be exported manually. Starting a queue asks before replacing an unsaved model, and asks for STBN download permission when needed.
+
+Each hub batch writes `batch.json` in its output folder, updating it between jobs. It lists the source scene, saved settings, status, error, duration and exported PLY for each entry. `output` is relative to the batch folder; `run_dir` and `config`, when available, point to the trainer's run directory and its resolved `config.json`. The session's `errors.log` path is included for diagnostics. A failed manifest update stops the queue to avoid running further jobs without a reliable record.
+
+For headless batch runs, use:
+
+```sh
+python -m trainer.frontend.batch --scene datasets/tandt/truck --scene datasets/360_v2/room --preset balanced --preset quality
+```
+
+This trains every scene with every selected preset (Balanced by default). Each batch gets a new directory under `outputs/train/batch-*/`, with a numbered directory and `output.ply` for each run. `batch.json` records the scene, preset, overrides, status, elapsed time and paths to the output, resolved config and error log; these paths are relative to the batch folder. The terminal also prints a summary. Failed runs do not stop the remaining runs, and the command exits nonzero if any run fails. Ctrl+C stops the batch and leaves the remaining runs pending in the summary.
+
+Use `--iters`, `--downsample` or `--backend` to apply the same override to every run. As with the normal CLI, Ultrafast downloads its STBN masks on first use; see [asset terms](stbn_pixel_sampling.md).
+
 ## Evaluation and PLY export
 
 All presets reserve every eighth camera in filename order, starting with the first. Evaluation, metric logging and copies of the reference photos are off by default in the CLI and hub. Enable **Evaluate image quality** under **Advanced training settings** in the hub, or choose a CLI option below. Change the split with `--eval-holdout-stride`, or use `--eval 0` to train on every camera.

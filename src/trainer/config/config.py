@@ -7,7 +7,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from trainer.config.config_types import DensificationMode, SplatKernel
+from trainer.config.config_types import DensificationMode, MaskMode, SplatKernel
 
 
 QUALITY_STEPS = 3500
@@ -57,6 +57,18 @@ class LossConfig:
     alpha_weight: float = 0.0
     ssim_weight: float = 0.2
     l2_weight: float = 0.0
+    mask_mode: MaskMode = MaskMode.NONE
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "mask_mode", MaskMode(self.mask_mode))
+
+    @property
+    def mask_enabled(self) -> bool:
+        return self.mask_mode != MaskMode.NONE
+
+    @property
+    def mask_segments(self) -> bool:
+        return self.mask_mode in (MaskMode.SEGMENT, MaskMode.SEGMENT_AND_IGNORE)
 
 
 @dataclass(frozen=True)
@@ -154,6 +166,7 @@ class ShaderSpecialization:
     splat_kernel: SplatKernel = SplatKernel.GAUSSIAN
     splat_profile_power: float = 1.0
     splat_profile_onset: float = 0.0
+    masking_enabled: bool = False
 
 
 @dataclass(frozen=True)

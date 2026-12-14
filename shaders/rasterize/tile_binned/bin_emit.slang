@@ -20,10 +20,17 @@ void binEmit(
     StructuredBuffer<uint> depth_count,
     StructuredBuffer<uint> pair_offset_by_depth,   // exclusive scan of tile counts in depth order
     StructuredBuffer<uint> pair_total,             // [1] the scan's total
+#if MASKING_ENABLED
+    StructuredBuffer<uint> tile_mask,
+#endif
     RWStructuredBuffer<uint> tile_keys,
     RWStructuredBuffer<uint> values,
     // Sort-pair capacity; pairs past it are dropped (the host also clamps the sort count).
-    uniform uint max_sort_pairs)
+    uniform uint max_sort_pairs
+#if MASKING_ENABLED
+    , uniform uint mask_enabled
+#endif
+    )
 {
     uint pair = linearThreadIndex256(dtid);
     if (pair >= min(pair_total[0], max_sort_pairs)) return;
@@ -44,9 +51,14 @@ void binEmit(
     SplatTiles tiles;
     SplatTiles.make(blend_data[gid], camera[0].image_size, tiles);
     uint2 tile;
-    tiles.walk(pair - pair_offset_by_depth[rank], tile);
-
     uint num_tiles_x = (uint(camera[0].image_size.x) + TILE_WIDTH - 1u) / TILE_WIDTH;
+#if MASKING_ENABLED
+    if (mask_enabled != 0u)
+        tiles.walkMasked(pair - pair_offset_by_depth[rank], tile, tile_mask, num_tiles_x);
+    else
+#endif
+        tiles.walkDense(pair - pair_offset_by_depth[rank], tile);
+
     tile_keys[pair] = tile.y * num_tiles_x + tile.x;
     values[pair] = gid;
 }

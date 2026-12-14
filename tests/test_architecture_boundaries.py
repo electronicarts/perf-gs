@@ -55,7 +55,7 @@ def test_pipeline_configuration_is_responsibility_scoped() -> None:
     assert tuple(config.CompositorConfig.__dataclass_fields__) == (
         "extinction_hardness",)
     assert tuple(config.LossConfig.__dataclass_fields__) == (
-        "alpha_weight", "ssim_weight", "l2_weight")
+        "alpha_weight", "ssim_weight", "l2_weight", "mask_mode")
     assert tuple(config.RegularizationConfig.__dataclass_fields__) == (
         "opacity_weight", "scale_weight")
 

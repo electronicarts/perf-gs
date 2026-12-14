@@ -16,7 +16,7 @@ from trainer.config.config import (
     ShaderSpecialization,
     StbnConfig,
 )
-from trainer.config.config_types import DensificationMode, LearningRateRecipe, SplatKernel
+from trainer.config.config_types import DensificationMode, LearningRateRecipe, MaskMode, SplatKernel
 
 # Widget kinds, derived from a Setting's own declaration (see :attr:`Setting.kind`).
 INT = "int"
@@ -182,6 +182,11 @@ SETTINGS: tuple[Setting, ...] = (
             help="SSIM loss weight (3DGS default 0.2); 0 = pure L2",
             minimum=0.0, maximum=1.0, speed=0.005, fmt="%.3f",
             note="0 = pure L1/L2"),
+    Setting("mask_mode", "mask mode", "loss", str, default=MaskMode.NONE.value,
+            choices=tuple(mode.value for mode in MaskMode),
+            about="Use masks/ and image alpha during training.",
+            help="none disables masks; ignore excludes masked pixels; segment trains "
+                 "masked pixels as empty space; segment_and_ignore uses three-state sidecar masks."),
     Setting("log_every", "log every N iters", "loss", int, default=0,
             about="How often the loss graph and the log sample loss and PSNR. Each "
                   "sample briefly stalls the GPU.",

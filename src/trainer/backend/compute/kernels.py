@@ -23,6 +23,10 @@ class KernelLibrary:
         self.session = device.slang_session if session is None else session
         self._kernels: dict[tuple[str, str], spy.ComputeKernel] = {}
 
+    def has_define(self, name: str) -> bool:
+        value = dict(self.session.desc.compiler_options.defines).get(name)
+        return value is not None and str(value) not in ("", "0")
+
     def kernel(self, path: str, entry: str) -> spy.ComputeKernel:
         key = (path, entry)
         if key not in self._kernels:

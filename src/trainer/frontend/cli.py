@@ -131,6 +131,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--scale-reg", type=float, default=RegularizationConfig.scale_weight)
     parser.add_argument("--w-alpha", type=float, default=LossConfig.alpha_weight,
                     help="alpha loss weight; set > 0 for RGBA targets (e.g. 1.0)")
+    _shared(parser, "mask_mode")
     _shared(parser, "lambda_ssim")
     _shared(parser, "max_splats")
     _shared(parser, "final_splat_fraction")

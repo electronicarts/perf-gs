@@ -71,6 +71,11 @@ def test_hardness_one_specialization_emits_define() -> None:
         "COMPOSITOR_HARDNESS_ONE": "1"}
 
 
+def test_masking_specialization_emits_define() -> None:
+    assert shader_defines(ShaderSpecialization(masking_enabled=True)) == {
+        "MASKING_ENABLED": "1"}
+
+
 def test_specialization_compiles_hardness_away_only_when_target_le_one() -> None:
     on = shader_specialization(_parse("--adam-moments", "fp32", "--extinction-hardness", "1"))
     assert shader_defines(on) == {"COMPOSITOR_HARDNESS_ONE": "1"}
@@ -310,6 +315,8 @@ def test_per_camera_renders_do_not_depend_on_the_ground_truth_dump(tmp_path) -> 
 def test_ground_truths_land_one_per_camera_and_are_not_rewritten(tmp_path) -> None:
     targets = object.__new__(TargetDataset)
     targets._use_alpha = False
+    targets._mask_mode = "none"
+    targets._original_alpha = [None] * 4
     targets._srgb = [np.full((3, 5, 3), i / 4.0, dtype=np.float32) for i in range(4)]
     cams_dir = tmp_path / "cams"
     cams_dir.mkdir()
@@ -438,11 +445,13 @@ def test_preview_cache_reuses_pristine_points_and_tracks_loader_inputs(tmp_path,
     args = hub.app.args
     args.scene = str(path)
     args.stereo_init, args.max_splats = True, 64
+    args.mask_mode = "none"
     args.densify_from, args.densify_to, args.densify_every = 0, 3, 1
     def reject_reparse(*args, **kwargs):
         raise AssertionError("Starting from preview unexpectedly reopened the COLMAP files")
     monkeypatch.setattr(scene, "load_colmap", reject_reparse)
-    def add_point(dataset, train_indices, limit):
+    def add_point(dataset, train_indices, limit, mask_mode):
+        assert mask_mode == "none"
         assert train_indices == [1, 3]
         for k, value in dataset.initial_points.items():
             dataset.initial_points[k] = np.concatenate((value, value[:1]))

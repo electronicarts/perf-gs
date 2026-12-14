@@ -14,6 +14,14 @@ class DensificationMode(str, Enum):
     STRUCTURE_AWARE = "structure_aware"
 
 
+class MaskMode(str, Enum):
+    """How dataset masks affect training."""
+    NONE = "none"
+    IGNORE = "ignore"
+    SEGMENT = "segment"
+    SEGMENT_AND_IGNORE = "segment_and_ignore"
+
+
 class SplatKernel(str, Enum):
     """How a splat's projected footprint becomes alpha (CLI ``--splat-kernel``).
     Declaration order is the shader's SPLAT_KERNEL index (primitives/gaussian/eval.slang)."""

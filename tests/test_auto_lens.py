@@ -91,3 +91,55 @@ def test_cli_selects_calibrated_or_manual_strength():
     assert not parse_args(['--lens-strength', '.65']).auto_lens
     with pytest.raises(SystemExit):
         parse_args(['--auto-lens', '--lens-strength', '.65'])
+
+
+def test_auto_lens_with_masked_targets(tmp_path):
+    train_images, targets = plane_sequence(tmp_path, .65)
+    for index in train_images.values():
+        image = targets[index]
+        alpha = np.ones((*image.shape[:2], 1), dtype=np.float32)
+        alpha[:, :image.shape[1] // 4] = 0
+        targets[index] = np.concatenate((image, alpha), axis=-1)
+    fitted, support = fit_lens_strength(tmp_path, train_images, targets, use_mask=True)
+    assert support >= 60
+    assert fitted == pytest.approx(.65, abs=.03)
+
+
+def test_masked_sampling_rejects_all_invalid_bilinear_neighbors():
+    from trainer.data.lens_calibration import _sample_tracks
+
+    image = np.full((32, 32, 3), .5, dtype=np.float32)
+    mask = np.ones((32, 32), dtype=np.float32)
+    mask[10, 12] = 0
+    features = {'xy': np.array([[10.75, 10.75], [22.5, 22.5]], dtype=np.float32),
+                'id': np.array([3, 5])}
+    intrinsics = {'width': 32, 'height': 32, 'cx': 16, 'cy': 16, 'fx': 30, 'fy': 30}
+    ids, _, intensity = _sample_tracks(features, intrinsics, image, mask)
+    np.testing.assert_array_equal(ids, [5])
+    np.testing.assert_allclose(intensity, np.log(.5))
+
+
+def test_masked_sampling_handles_empty_and_large_track_sets():
+    from trainer.data.lens_calibration import _sample_tracks
+
+    image = np.full((32, 32, 3), .5, dtype=np.float32)
+    mask = np.ones((32, 32), dtype=np.float32)
+    intrinsics = {'width': 32, 'height': 32, 'cx': 16, 'cy': 16, 'fx': 30, 'fy': 30}
+    empty = {'xy': np.empty((0, 2), dtype=np.float32), 'id': np.empty(0, dtype=np.int64)}
+    assert all(len(value) == 0 for value in _sample_tracks(empty, intrinsics, image, mask))
+    features = {'xy': np.full((35_000, 2), 16.5, dtype=np.float32),
+                'id': np.arange(35_000)}
+    ids, _, intensity = _sample_tracks(features, intrinsics, image, mask)
+    np.testing.assert_array_equal(ids, features['id'])
+    np.testing.assert_allclose(intensity, np.log(.5))
+
+
+def test_alpha_does_not_mask_calibration_when_masking_is_disabled(tmp_path):
+    train_images, targets = plane_sequence(tmp_path, .65)
+    expected = fit_lens_strength(tmp_path, train_images, targets)
+    for index in train_images.values():
+        image = targets[index]
+        alpha = np.zeros((*image.shape[:2], 1), dtype=np.float32)
+        targets[index] = np.concatenate((image, alpha), axis=-1)
+    assert fit_lens_strength(tmp_path, train_images, targets) == pytest.approx(expected)
+    assert fit_lens_strength(tmp_path, train_images, targets, use_mask=True) == (0., 0)

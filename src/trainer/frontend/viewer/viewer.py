@@ -25,6 +25,7 @@ from trainer.frontend.viewer.ui import InputMap, Panel
 from trainer.frontend.viewer.ui.sections import (
     Actions,
     CameraControls,
+    batch_section,
     configuration_section,
     controls_section,
     dataset_section,
@@ -818,6 +819,11 @@ class Viewer:
             pause=self.pause_training,
             resume=self.resume_training,
             stop=self.request_stop_training,
+            add_batch=lambda: self.state.request("add_batch"),
+            start_batch=lambda: self.state.request("start_batch"),
+            clear_batch=lambda: self.state.request("clear_batch"),
+            remove_batch=lambda job_id: self.state.request(f"remove_batch:{job_id}"),
+            change_batch_page=self.state.change_batch_page,
             export=lambda: self.state.request("export"),
             reveal_export=lambda: self.state.request("reveal"),
             confirm=lambda: self.state.request("confirm"),
@@ -838,6 +844,7 @@ class Viewer:
             result_section(panel, view, actions)
         training_section(panel, view, actions, self.state.setup if self._hub else None)
         if self._hub:
+            batch_section(panel, view, actions)
             configuration_section(
                 panel, view, self.state.setup,
                 show_all=lambda: view.show_all_config,

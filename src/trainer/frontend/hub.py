@@ -9,18 +9,20 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 from typing import TYPE_CHECKING
 
 from trainer.backend.render import stbn_table
 from trainer.data.colmap import ColmapDataset, _find_sparse_dir, load_colmap
+from trainer.frontend.batch_manifest import write_manifest
 from trainer.frontend.profiling.profiler import apply_profile_session_overrides
 from trainer.frontend.reporting.error_log import report_exception
 from trainer.frontend.scene import holdout_split, split_camera_sets
 from trainer.frontend.viewer.session import (
-    Confirm, DatasetInfo, ERROR, KIND_COLMAP, KIND_IMAGES, OK,
-    Session, ToolsState, WARN, format_duration,
+    BatchItem, Confirm, DatasetInfo, ERROR, KIND_COLMAP, KIND_IMAGES, OK,
+    Session, ToolsState, TrainingState, WARN, format_duration,
 )
 from trainer.frontend.viewer.viewer_control import ViewerSession
 
@@ -90,6 +92,19 @@ def _reveal_folder(folder: Path) -> None:
             raise OSError("xdg-open is not available")
         subprocess.Popen([opener, str(folder)], start_new_session=True)
 
+
+@dataclass
+class BatchJob:
+    id: int
+    scene: str
+    settings: dict
+    status: str = "pending"
+    output: str = ""
+    error: str = ""
+    seconds: float | None = None
+    run_dir: str = ""
+
+
 class TrainingHub:
     def __init__(self, app: TrainingApplication) -> None:
         self.app = app
@@ -97,6 +112,8 @@ class TrainingHub:
         self._scene_cache: tuple[tuple, ColmapDataset] | None = None
         # NVIDIA's STBN masks carry their own license, so they download only after the user accepts it.
         self._stbn_accepted = False
+        self._batch: list[BatchJob] = []
+        self._next_batch_id = 0
 
     def _colmap_key(self, scene_dir, dataset):
         args = self.app.args
@@ -201,6 +218,9 @@ class TrainingHub:
                 elif command in ("download_stbn_then_train", "download_stbn_then_restart"):
                     self._stbn_accepted = True
                     command = command.removeprefix("download_stbn_then_")
+                elif command == "batch_accept_stbn":
+                    self._stbn_accepted = True
+                    command = "batch_discard"
             elif command == "cancel":
                 state.take_confirm(accept=False)
                 self._pending_drop = None
@@ -238,12 +258,183 @@ class TrainingHub:
                         self._hub_dropped(str(folder))
             elif command == "load_dropped":
                 self._hub_load_pending_drop()
+            elif command == "add_batch":
+                self._hub_add_batch()
+            elif command and command.startswith("remove_batch:"):
+                try:
+                    self._hub_remove_batch(int(command.removeprefix("remove_batch:")))
+                except ValueError:
+                    pass
+            elif command == "clear_batch" and not state.batch_snapshot().active:
+                self._batch.clear()
+                self._publish_batch()
+            elif command in ("start_batch", "batch_discard"):
+                self._hub_start_batch(allow_discard=command == "batch_discard")
             elif command in ("train", "restart"):
                 scene = self._hub_request_training(restart=command == "restart")
                 if scene is not None:
                     return scene
             time.sleep(0.05)
         return None
+
+    def _publish_batch(self, *, active: bool = False) -> None:
+        state = self.app._viewer.state
+        lines = []
+        items = []
+        for job in self._batch:
+            line = f"{job.status}: {Path(job.scene).name} · {job.settings['preset']}"
+            name = Path(job.scene).name
+            if len(name) > 28:
+                name = name[:25] + "..."
+            items.append(BatchItem(job.id, f"{job.status}: {name} · {job.settings['preset']}"))
+            if job.seconds is not None:
+                line += f" · {format_duration(job.seconds)}"
+            if job.output:
+                line += f" -> {job.output}"
+            if job.error:
+                line += f" · {job.error}"
+            lines.append(line)
+        state.set_batch(tuple(lines), sum(job.status == "pending" for job in self._batch),
+                        active, tuple(items))
+
+    def _hub_add_batch(self) -> None:
+        state = self.app._viewer.state
+        snap = state.snapshot()
+        if not snap.show_run_settings or snap.busy or state.batch_snapshot().active:
+            return
+        self._next_batch_id += 1
+        self._batch.append(BatchJob(self._next_batch_id, str(Path(state.scene_dir).resolve()),
+                                    state.setup.values()))
+        self._publish_batch()
+        state.notify("Added to batch queue", OK)
+
+    def _hub_remove_batch(self, job_id: int) -> None:
+        state = self.app._viewer.state
+        snap = state.snapshot()
+        if state.batch_snapshot().active or snap.busy or snap.training_live or snap.confirm is not None:
+            return
+        self._batch = [job for job in self._batch if job.id != job_id]
+        self._publish_batch()
+
+    def _hub_start_batch(self, *, allow_discard: bool = False) -> None:
+        from trainer.frontend.settings import TrainingSetup
+
+        state = self.app._viewer.state
+        snap = state.snapshot()
+        batch = state.batch_snapshot()
+        if (not snap.hub or not batch.pending or batch.active or snap.busy
+                or snap.training_live or snap.confirm is not None):
+            return
+        if snap.unexported and not allow_discard:
+            state.ask(Confirm(key="batch", title="Discard the current model?",
+                              body="Starting the queue replaces the unsaved model in memory.",
+                              command="batch_discard", confirm_label="Discard and start"))
+            return
+        pending = [job for job in self._batch if job.status == "pending"]
+        if not self._stbn_accepted and any(
+                self._stbn_download_needed(TrainingSetup(job.settings)) for job in pending):
+            state.ask(Confirm(key="batch", title="The queue needs NVIDIA's STBN masks",
+                              body="About 30 MB from github.com/NVIDIA-RTX/STBN, licensed for "
+                                   "non-commercial research only.",
+                              command="batch_accept_stbn", confirm_label="Download and start"))
+            return
+
+        root = Path("outputs/train")
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            batch_dir = Path(mkdtemp(prefix="batch-", dir=root))
+        except OSError as error:
+            state.notify(f"Could not create batch directory: {error}", ERROR)
+            return
+
+        def save_manifest() -> None:
+            error_log = getattr(self.app, "error_log", None)
+            records = []
+            for index, job in enumerate(pending, 1):
+                config = Path(job.run_dir) / "config.json" if job.run_dir else None
+                records.append({
+                    "index": index, "scene": job.scene, "preset": job.settings["preset"],
+                    "settings": job.settings, "status": job.status,
+                    "output": f"{index:03d}/output.ply" if job.output else None,
+                    "run_dir": job.run_dir or None,
+                    "config": str(config.resolve()) if config and config.is_file() else None,
+                    "error": job.error or None, "seconds": job.seconds,
+                    "error_log": str(error_log.path) if error_log else None,
+                })
+            write_manifest(batch_dir / "batch.json", records)
+
+        def try_save_manifest() -> bool:
+            try:
+                save_manifest()
+                return True
+            except (OSError, TypeError, ValueError) as error:
+                state.notify(f"Batch stopped: could not write manifest: {error}", ERROR)
+                state.log(f"[batch] could not write manifest: {error}")
+                return False
+
+        if not try_save_manifest():
+            return
+        self._publish_batch(active=True)
+        try:
+            for index, job in enumerate(pending, 1):
+                if not self.app._viewer.is_alive():
+                    break
+                job.status = "running"
+                self._publish_batch(active=True)
+                if not try_save_manifest():
+                    job.status = "pending"
+                    break
+                try:
+                    proceed = self._hub_run_batch_job(job, batch_dir / f"{index:03d}" / "output.ply")
+                finally:
+                    saved = try_save_manifest()
+                if not saved or not proceed:
+                    break
+        finally:
+            self._publish_batch()
+            for line in state.batch_snapshot().lines:
+                state.log(f"[batch] {line}")
+            state.log(f"[batch] queue finished; outputs in {batch_dir.resolve()}")
+
+    def _hub_run_batch_job(self, job: BatchJob, output: Path) -> bool:
+        """Run one job; return False when the queue must stop to preserve the model."""
+        from trainer.frontend.settings import TrainingSetup
+
+        state = self.app._viewer.state
+        started = time.monotonic()
+        state.dataset_ready(DatasetInfo(path=job.scene, kind=KIND_COLMAP, scene_dir=job.scene))
+        try:
+            self._hub_train_scene(job.scene, TrainingSetup(job.settings))
+        except Exception as error:  # noqa: BLE001 - keep the hub usable after a failed job
+            self._hub_run_failed("running the batch job", error)
+        job.seconds = time.monotonic() - started
+        snap = state.snapshot()
+        if snap.training_state == TrainingState.COMPLETED and snap.result.run_dir:
+            job.run_dir = str(Path(snap.result.run_dir).resolve())
+        if self.app.viewer.stop_requested():
+            job.status = "stopped"
+            return False
+        if snap.training_state != TrainingState.COMPLETED:
+            job.status, job.error = "failed", snap.training_error or "Run did not complete"
+            state.log(f"[batch] {job.scene} ({job.settings['preset']}): {job.error}")
+            return not snap.unexported
+        if snap.result.stopped:
+            job.status, job.error = "failed", "Training ended early; see Diagnostics"
+            return False
+        try:
+            output.parent.mkdir()
+        except OSError as error:
+            state.result_failed(f"Could not create {output.parent}: {error}")
+            job.status, job.error = "failed", str(error)
+            return False
+        if not self._hub_export_to(output):
+            job.status, job.error = "failed", state.snapshot().result_error
+            state.log(f"[batch] export failed for {job.scene}: {job.error}")
+            return False
+        job.status, job.output = "completed", str(output.resolve())
+        state.log(f"[batch] {job.scene} ({job.settings['preset']}) -> {job.output}")
+        self._publish_batch(active=True)
+        return True
 
     def _hub_dropped(self, path: str) -> None:
         """Load a dropped folder, asking first if it would replace an existing result."""
@@ -391,8 +582,6 @@ class TrainingHub:
     def _hub_export_ply(self) -> bool:
         """Choose a destination before downloading the trained model from the GPU."""
         from slangpy import platform
-        from trainer.backend.export import save_ply
-
         state = self.app._viewer.state
         if self.app.pipeline is None:
             state.result_failed("Nothing to export yet - train a scene first.")
@@ -414,6 +603,12 @@ class TrainingHub:
             if path.exists():
                 state.result_failed(f"{path.name} already exists. Select that file to replace it.")
                 return False
+        return self._hub_export_to(path)
+
+    def _hub_export_to(self, path: Path) -> bool:
+        from trainer.backend.export import save_ply
+
+        state = self.app._viewer.state
         state.begin_activity(f"Exporting {path.name}")
         state.log(f"exporting {path.name} …")
         # save_ply reads back the gaussian buffers, so the render thread must be off the queue.
@@ -423,6 +618,7 @@ class TrainingHub:
                 pending = Path(staging) / path.name
                 save_ply(self.app._pipeline, pending)
                 pending.replace(path)
+            size_mb = path.stat().st_size / (1024 * 1024)
         except Exception as error:                     # noqa: BLE001
             state.result_failed(f"Could not write {path}: {error}")
             state.notify("Export failed", ERROR)
@@ -430,7 +626,6 @@ class TrainingHub:
             return False
         finally:
             self.app.viewer.resume_rendering()
-        size_mb = path.stat().st_size / (1024 * 1024)
         state.result_exported(str(path.resolve()), size_mb)
         state.notify(f"Exported {path.name}", OK)
         state.log(f"exported {size_mb:,.1f} MB -> {path.resolve()}")

@@ -14,6 +14,7 @@ from PIL import Image
 from trainer.common.color import srgb_to_linear
 from trainer.common.metrics import psnr as psnr_image, ssim as ssim_image
 from trainer.frontend.run_control import Checkpoint, uninterrupted
+from trainer.frontend.evaluation.validity import view_validity
 
 if TYPE_CHECKING:
     from trainer.backend.render.pipeline import TrainingPipeline
@@ -47,8 +48,17 @@ def eval_test_psnr_srgb(pipeline: "TrainingPipeline", scene,
         checkpoint()
         pipeline.render(scene.images[cam_i].camera)
         r = np.clip(pipeline.read_output_image()[..., :3], 0.0, 1.0)
-        frames.append(psnr_image(r, targets_srgb[cam_i][..., :3]))
+        target = targets_srgb[cam_i]
+        mask = view_validity(scene.images[cam_i], target)
+        if mask is not None:
+            if not mask.any():
+                continue
+            frames.append(psnr_image(r[mask], target[..., :3][mask]))
+        else:
+            frames.append(psnr_image(r, target[..., :3]))
     checkpoint()
+    if not frames and test_indices:
+        raise ValueError("No valid pixels in convergence views")
     return (float(np.mean(frames)) if frames else 0.0), n_g
 
 
@@ -81,6 +91,7 @@ def run_eval_sweep(
     psnr_srgb_mask_frames = []
     ssim_srgb_frames = []
     lpips_frames: list[float] = []
+    n_masked_views = 0
 
     lpips_ready = False
     if with_lpips:
@@ -94,16 +105,25 @@ def run_eval_sweep(
         pipeline.render(entry.camera)
 
         r_srgb = np.clip(pipeline.read_output_image()[..., :3], 0.0, 1.0)
-        t_srgb = targets_srgb[cam_i][..., :3]
-        psnr_srgb_frames.append(psnr_image(r_srgb, t_srgb))
-        ssim_srgb_frames.append(ssim_image(r_srgb, t_srgb))
+        target = targets_srgb[cam_i]
+        t_srgb = target[..., :3]
+        valid = view_validity(entry, target)
+        if valid is not None and not valid.any():
+            continue
+        n_masked_views += int(valid is not None and not valid.all())
+        psnr_srgb_frames.append(psnr_image(r_srgb, t_srgb) if valid is None
+                                else psnr_image(r_srgb[valid], t_srgb[valid]))
+        ssim_srgb_frames.append(ssim_image(r_srgb, t_srgb, mask=valid))
         r_lin = srgb_to_linear(r_srgb)
         t_lin = targets_linear(cam_i)
-        psnr_lin_frames.append(psnr_image(r_lin, t_lin))
+        psnr_lin_frames.append(psnr_image(r_lin, t_lin) if valid is None
+                               else psnr_image(r_lin[valid], t_lin[valid]))
         mask = (t_srgb.sum(-1) > 0.05) | (r_srgb.sum(-1) > 0.05)
+        if valid is not None:
+            mask &= valid
         if mask.sum() > 0:
             psnr_srgb_mask_frames.append(psnr_image(r_srgb[mask], t_srgb[mask]))
-        if lpips_ready:
+        if lpips_ready and (valid is None or valid.all()):
             value = perceptual.lpips(r_srgb, t_srgb)
             if value is not None:
                 lpips_frames.append(value)
@@ -113,6 +133,8 @@ def run_eval_sweep(
     def _mean(values: list[float]) -> float:
         return float(np.mean(values)) if values else 0.0
 
+    if not psnr_srgb_frames and test_indices:
+        raise ValueError("No valid pixels in evaluation views")
     psnr_srgb = _mean(psnr_srgb_frames)
     ssim_srgb = _mean(ssim_srgb_frames)
     psnr_lin = _mean(psnr_lin_frames)
@@ -124,7 +146,9 @@ def run_eval_sweep(
         "iter": it,
         "elapsed_s": elapsed_train,
         "n_gaussians": eval_n_g,
-        "n_eval_cams": len(test_indices),
+        "n_eval_cams": len(psnr_srgb_frames),
+        "n_masked_views": n_masked_views,
+        "n_skipped_empty_views": len(test_indices) - len(psnr_srgb_frames),
         "eval_holdout": bool(eval_holdout),
         # Paper metric: mean of per-image PSNR/SSIM over the test split.
         "psnr_srgb": psnr_srgb,

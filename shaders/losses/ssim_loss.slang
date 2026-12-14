@@ -1,9 +1,18 @@
 // Copyright (c) 2026 Electronic Arts Inc. All rights reserved.
 
+#ifndef VALIDITY_MASK_ENABLED
+#define VALIDITY_MASK_ENABLED 0
+#endif
+
+#if VALIDITY_MASK_ENABLED
+#include "../common/validity.slang"
+#endif
+
 #include "../common/types.slang"
 #include "../common/stbn.slang"
 
-// SSIM over an 11x11 Gaussian window (sigma 1.5, zero padding) as in 3DGS. Separable and LDS-tiled:
+// SSIM over an 11x11 Gaussian window (sigma 1.5), separable and LDS-tiled.
+// Masked windows normalize by their valid weight; the standard path uses zero padding.
 // a 16x16 group stages its tile plus a 5-texel apron (26x26), row-filters it, then column-filters.
 
 static const int WINDOW_RADIUS = 5;
@@ -11,11 +20,13 @@ static const int WINDOW = 2 * WINDOW_RADIUS + 1;
 static const float C1 = 0.0001;  // (0.01)^2
 static const float C2 = 0.0009;  // (0.03)^2
 
-// exp(-k^2 / (2 * 1.5^2)) for k = -5..5 and 1 / (sum of the 121 2D weights).
+// exp(-k^2 / (2 * 1.5^2)) for k = -5..5.
 static const float GAUSS[WINDOW] = {
     0.00386592014, 0.0285655008, 0.135335283, 0.411112291, 0.800737403, 1.0,
     0.800737403, 0.411112291, 0.135335283, 0.0285655008, 0.00386592014 };
+#if !VALIDITY_MASK_ENABLED
 static const float INV_WINDOW_SUM = 0.0707622378;
+#endif
 
 static const uint TILE = 16;                          // = numthreads per axis
 static const uint THREADS = TILE * TILE;
@@ -49,6 +60,10 @@ uint columnTap(uint3 thread, int k)
 // Pass 1: the back-projection maps m1, m2, m3 per channel.
 groupshared float gs_x[3][APRON_TEXELS];        // rendered, per channel
 groupshared float gs_y[3][APRON_TEXELS];        // target, per channel
+#if VALIDITY_MASK_ENABLED
+groupshared float gs_valid[APRON_TEXELS];       // validity within the image
+groupshared float gs_valid_rows[ROW_SUMS];
+#endif
 groupshared float gs_moments[5][ROW_SUMS];      // row sums of x, y, xx, yy, xy
 
 [shader("compute")]
@@ -67,12 +82,30 @@ void ssimComputeMaps(
     for (uint i = t; i < APRON_TEXELS; i += THREADS)
     {
         int2 q = apronTexel(gid, i);
+#if VALIDITY_MASK_ENABLED
+        float3 x = float3(0.0), y = float3(0.0);
+        float valid = 0.0;
+#else
         float3 x = float3(0.0), y = float3(0.0);   // zero padding
+#endif
         if (insideFrame(q, frame_dim))
         {
+#if VALIDITY_MASK_ENABLED
+            float4 target = target_image[uint2(q)];
+            if (isValidAlpha(target.a))
+            {
+                x = output_image[uint2(q)].rgb;
+                y = target.rgb;
+                valid = 1.0;
+            }
+#else
             x = output_image[uint2(q)].rgb;
             y = target_image[uint2(q)].rgb;
+#endif
         }
+#if VALIDITY_MASK_ENABLED
+        gs_valid[i] = valid;
+#endif
         [unroll] for (uint c = 0; c < 3; c++)
         {
             gs_x[c][i] = x[c];
@@ -80,6 +113,22 @@ void ssimComputeMaps(
         }
     }
     GroupMemoryBarrierWithGroupSync();
+#if VALIDITY_MASK_ENABLED
+
+    // A masked window is normalized by its actual valid Gaussian weight.
+    for (uint i = t; i < ROW_SUMS; i += THREADS)
+    {
+        uint base = rowSumBase(i);
+        float sum = 0.0;
+        [unroll] for (int k = 0; k < WINDOW; k++)
+            sum += GAUSS[k] * gs_valid[base + k];
+        gs_valid_rows[i] = sum;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    float valid_weight = 0.0;
+    [unroll] for (int k = 0; k < WINDOW; k++)
+        valid_weight += GAUSS[k] * gs_valid_rows[columnTap(gtid, k)];
+#endif
 
     float3 mu_x, mu_y, Ex2, Ey2, Exy;
     [unroll] for (uint c = 0; c < 3; c++)
@@ -128,7 +177,20 @@ void ssimComputeMaps(
     uint2 p = gid.xy * TILE + gtid.xy;
     if (p.x >= frame_dim.x || p.y >= frame_dim.y) return;
 
+#if VALIDITY_MASK_ENABLED
+    if (isInvalidAlpha(target_image[p].a))
+    {
+        ssim_m1[p] = float4(0.0);
+        ssim_m2[p] = float4(0.0);
+        ssim_m3[p] = float4(0.0);
+        return;
+    }
+
+    // The center is valid, so valid_weight includes its positive center weight.
+    float inv_w = 1.0 / max(valid_weight, 1e-8);
+#else
     float inv_w = INV_WINDOW_SUM;
+#endif
     mu_x *= inv_w;  mu_y *= inv_w;
     float3 sigma_x2 = Ex2 * inv_w - mu_x * mu_x;
     float3 sigma_y2 = Ey2 * inv_w - mu_y * mu_y;
@@ -145,7 +207,7 @@ void ssimComputeMaps(
     float3 dS_dsx2 = -A * B / (Cc * D * D);
     float3 dS_dsxy = 2.0 * A / CcD;
 
-    // Pass 2's convolution supplies w; the window-constant inv_w is folded in here (d(mu_x)/dx_q =
+    // Pass 2's convolution supplies w; this window's inv_w is folded in here (d(mu_x)/dx_q =
     // w*inv_w, d(sigma_x2)/dx_q = 2*w*inv_w*(x_q-mu_x), d(sigma_xy)/dx_q = w*inv_w*(y_q-mu_y)).
     float3 m1 = (dS_dmux - 2.0 * mu_x * dS_dsx2 - mu_y * dS_dsxy) * inv_w;
     float3 m2 = (2.0 * dS_dsx2) * inv_w;
@@ -239,7 +301,12 @@ void ssimGradient(
     uint2 p = gid.xy * TILE + gtid.xy;
     if (p.x >= frame_dim.x || p.y >= frame_dim.y) return;
 
+#if VALIDITY_MASK_ENABLED
+    if ((isInvalidAlpha(target_image[p].a)) ||
+        !stbnSelected(stbn_table, p, stbn_dims, stbn_slice, stbn_tile_pixels))
+#else
     if (!stbnSelected(stbn_table, p, stbn_dims, stbn_slice, stbn_tile_pixels))
+#endif
     {
         dL_dC[p] = float4(0.0);
         return;

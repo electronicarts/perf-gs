@@ -116,50 +116,31 @@ def test_parse_all_supported_camera_models_text_and_binary(
 
     for parsed in (txt_cams, bin_cams):
         cam = parsed[1]
-        assert cam["model"] == model_name
-        assert cam["width"] == 640 and cam["height"] == 480
-        assert cam["fx"] == pytest.approx(params[0])
-        assert cam["cx"] == pytest.approx(params[1] if len(params) == 3 or model_name in {"SIMPLE_RADIAL", "RADIAL", "SIMPLE_RADIAL_FISHEYE", "RADIAL_FISHEYE"} else params[2])
-        assert cam["distortion"] == expected_distortion
-        assert cam["dist_coeffs"] == pytest.approx(expected_coeffs)
+        assert cam.model_name == model_name
+        assert cam.model_id == model_id
+        assert cam.width == 640 and cam.height == 480
+        assert cam.params == pytest.approx(params)
     assert txt_cams == bin_cams
 
 
 def test_unsupported_models_fail_cleanly_without_binary_stream_desync(tmp_path: Path) -> None:
     txt_path = tmp_path / "cameras.txt"
     _write_cameras_txt(txt_path, [(1, "FOV", 640, 480, (500.0, 500.0, 320.0, 240.0, 0.5))])
-    with pytest.raises(ValueError, match="unsupported COLMAP camera model FOV"):
-        _parse_cameras(txt_path)
+    assert _parse_cameras(txt_path)[1].model_name == "FOV"
 
-    # Known unsupported model (FOV=7, 5 params) skipped safely without corrupting camera 2.
     bin_path = tmp_path / "cameras.bin"
     _write_cameras_bin(bin_path, [
         (1, 7, 640, 480, (500.0, 500.0, 320.0, 240.0, 0.5)),
         (2, 2, 800, 600, (600.0, 400.0, 300.0, -0.1)),
     ])
     parsed = _parse_cameras_bin(bin_path)
-    assert list(parsed.keys()) == [2]
-    assert parsed[2]["model"] == "SIMPLE_RADIAL"
+    assert parsed[1].model_name == "FOV"
+    assert parsed[2].model_name == "SIMPLE_RADIAL"
 
-    # Unknown model ID must error instead of guessing parameter byte count.
     unknown_bin = tmp_path / "unknown_cameras.bin"
     _write_cameras_bin(unknown_bin, [(1, 99, 640, 480, (1.0, 2.0, 3.0, 4.0))])
-    with pytest.raises(ValueError, match="unsupported COLMAP camera model id 99"):
+    with pytest.raises(ValueError, match="unknown COLMAP binary camera model id 99"):
         _parse_cameras_bin(unknown_bin)
-
-    # Referencing the skipped unsupported camera id when loading fails clearly.
-    scene = tmp_path / "scene"
-    (scene / "images").mkdir(parents=True)
-    sparse = scene / "sparse" / "0"
-    sparse.mkdir(parents=True)
-    _write_cameras_bin(sparse / "cameras.bin", [(1, 7, 640, 480, (500.0, 500.0, 320.0, 240.0, 0.5))])
-    _write_images_bin(sparse / "images.bin", [
-        (1, (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 1, "view.png", np.zeros((0, 2)), np.zeros(0, dtype=np.int64)),
-    ])
-    _write_points3d_bin(sparse / "points3D.bin", np.array([[0.0, 0.0, 2.0]]), np.array([[255, 255, 255]]))
-    cv2.imwrite(str(scene / "images" / "view.png"), np.zeros((480, 640, 3), dtype=np.uint8))
-    with pytest.raises(ValueError, match="unsupported COLMAP camera id 1"):
-        load_colmap(scene)
 
 
 def test_pinhole_and_zero_distortion_share_fast_path_and_reuse_maps(tmp_path: Path) -> None:
@@ -178,15 +159,15 @@ def test_pinhole_and_zero_distortion_share_fast_path_and_reuse_maps(tmp_path: Pa
     # Zero-coeff SIMPLE_RADIAL bypasses remap completely.
     _write_cameras_bin(sparse / "cameras.bin", [(1, 2, 160, 120, (140.0, 80.0, 60.0, 0.0))])
     zero_ds = load_colmap(scene)
-    assert all(entry.undistort_maps is None for entry in zero_ds.images)
+    assert all(entry.remap is None for entry in zero_ds.images)
 
     # Nonzero SIMPLE_RADIAL allocates one map pair shared across views and independent proj copies.
     _write_cameras_bin(sparse / "cameras.bin", [(1, 2, 160, 120, (140.0, 80.0, 60.0, -0.15))])
     dist_ds = load_colmap(scene)
     e0, e1 = dist_ds.images
-    assert e0.undistort_maps is not None
-    assert e0.undistort_maps[0] is e1.undistort_maps[0]
-    assert e0.undistort_maps[1] is e1.undistort_maps[1]
+    assert e0.remap is not None
+    assert e0.remap.map_x is e1.remap.map_x
+    assert e0.remap.map_y is e1.remap.map_y
     assert e0.camera.proj_matrix is not e1.camera.proj_matrix
     assert np.array_equal(e0.camera.proj_matrix, e1.camera.proj_matrix)
 
@@ -245,7 +226,7 @@ def test_undistort_on_load_aligns_image_blobs_with_projected_3d_points(
     ])
     _write_points3d_bin(sparse / "points3D.bin", pts_3d, np.full((len(pts_3d), 3), 200))
 
-    dataset = load_colmap(scene, downsample=downsample)
+    dataset = load_colmap(scene, downsample=downsample, width=w // downsample, height=h // downsample)
     entry = dataset.images[0]
     tw, th = entry.camera.image_size
     assert (tw, th) == (w // downsample, h // downsample)

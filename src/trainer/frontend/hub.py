@@ -106,8 +106,15 @@ class TrainingHub:
         if args.downsample is None:
             sources.update((path / "images_2", path / "poses_bounds.npy"))
         photos = dataset.image_dir
+        if (getattr(args, "fisheye_layout", "single") == "five"
+                and getattr(args, "fisheye_auto_mask", True)):
+            # Lens-boundary inference depends on source pixels, including nested folders.
+            sources.update(photos / entry.disk_name for entry in dataset.images
+                           if getattr(entry, "remap", None) is not None
+                           and entry.remap.valid_mask is not None)
         if photos.is_dir() and photos.name != "images" and (args.width is None or args.height is None):
-            sample = min((p for p in photos.iterdir() if p.suffix.lower() in (".jpg", ".jpeg", ".png")), default=None)
+            from trainer.data.image_io import iter_image_files
+            sample = next(iter(iter_image_files(photos)), None)
             if sample is not None:
                 sources.add(sample)
         if sparse is not None:
@@ -118,7 +125,11 @@ class TrainingHub:
             if source.exists():
                 stat = source.stat()
                 stamps.append((source, stat.st_size, stat.st_mtime_ns))
-        return path, args.width, args.height, args.downsample, args.init_opacity, tuple(stamps)
+        return (path, args.width, args.height, args.downsample, args.init_opacity,
+                getattr(args, "pano_layout", "cubemap"), getattr(args, "pano_fov", 90.0),
+                getattr(args, "fisheye_layout", "single"),
+                getattr(args, "fisheye_auto_mask", True),
+                tuple(stamps))
 
     def _cached_colmap(self, scene_dir: str) -> ColmapDataset | None:
         if self._scene_cache is not None:
@@ -271,7 +282,7 @@ class TrainingHub:
 
     def _hub_load_dataset(self, path: str) -> None:
         """INSPECTING -> detected -> (LOADING) -> READY / ERROR."""
-        from trainer.frontend.reconstruction import classify_dataset
+        from trainer.frontend.reconstruction import classify_dataset, is_panorama_dataset
 
         self._scene_cache = None
         state = self.app._viewer.state
@@ -284,8 +295,13 @@ class TrainingHub:
             self._hub_preview_scene(path)
             return
         if kind == KIND_IMAGES:
+            pano = is_panorama_dataset(path)
             state.dataset_ready(DatasetInfo(path=path, kind=kind))
-            state.notify("Image folder loaded - reconstruct it to train", OK)
+            if pano:
+                state.log("detected 360-degree equirectangular panoramas (will reconstruct via virtual pinhole rig)")
+                state.notify("360 panorama folder loaded - reconstruct it to train", OK)
+            else:
+                state.notify("Image folder loaded - reconstruct it to train", OK)
             return
         state.dataset_failed("No images and no sparse model here. A dataset is a "
                              "folder of images, or one with sparse/ + images/.")
@@ -541,6 +557,10 @@ class TrainingHub:
                 height=self.app.args.height,
                 downsample=self.app.args.downsample,
                 init_opacity=self.app.args.init_opacity,
+                fisheye_layout=getattr(self.app.args, "fisheye_layout", "single"),
+                fisheye_auto_mask=getattr(self.app.args, "fisheye_auto_mask", True),
+                pano_layout=getattr(self.app.args, "pano_layout", "cubemap"),
+                pano_fov=getattr(self.app.args, "pano_fov", 90.0),
             )
             shown = self.app.viewer.preview_points(dataset.initial_points)
             self._scene_cache = self._colmap_key(scene_dir, dataset), dataset
@@ -554,16 +574,17 @@ class TrainingHub:
 
         # The run's split is fixed by --eval / --eval-holdout-stride, so the preview can show it already.
         args = self.app.args
+        groups = [e.source_group for e in dataset.images]
         test, train = holdout_split(len(dataset.images), max(args.eval_holdout_stride, 1),
-                                    bool(args.eval_holdout))
+                                    bool(args.eval_holdout), groups=groups)
         self.app.viewer.attach_scene(split_camera_sets(dataset.images, test, train), snap=True)
-        first = dataset.images[0].camera if dataset.images else None
+        canvas_w, canvas_h = dataset.max_image_size
         info = state.snapshot().dataset
         state.dataset_ready(DatasetInfo(
             path=info.path or scene_dir, kind=info.kind or KIND_COLMAP,
             images=len(dataset.images),
-            width=int(getattr(first, "width", 0) or 0),
-            height=int(getattr(first, "height", 0) or 0),
+            width=int(canvas_w),
+            height=int(canvas_h),
             points=int(shown), scene_dir=info.scene_dir or scene_dir))
         state.result_initialized(int(shown))
         state.notify(f"{info.kind_label} loaded - {len(dataset.images)} images", OK)

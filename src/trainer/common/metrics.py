@@ -33,11 +33,11 @@ _WIN_1D = ssim_gaussian_window(11, 1.5)
 _WIN_2D = np.outer(_WIN_1D, _WIN_1D)
 
 
-def ssim(rendered: np.ndarray, target: np.ndarray) -> float:
+def ssim(rendered: np.ndarray, target: np.ndarray, *, mask: np.ndarray | None = None) -> float:
     """Per-image SSIM for HxWxC data in [0, 1], faithful to the 3DGS / SAD-GS reference.
 
-    Keep its 11x11 sigma=1.5 window and zero padding so results stay comparable; the
-    separable application is the same operator, since zero padding factorizes per axis.
+    Without a mask, use the standard zero-padded 11x11 sigma=1.5 window.
+    With a mask, normalize each window by its valid weights and average valid centers.
     """
     from scipy.ndimage import correlate1d  # scipy is always present
 
@@ -56,19 +56,38 @@ def ssim(rendered: np.ndarray, target: np.ndarray) -> float:
         rows = correlate1d(img2d, w1d, axis=0, mode="constant", cval=0.0)
         return correlate1d(rows, w1d, axis=1, mode="constant", cval=0.0)
 
+    valid = None
+    if mask is not None:
+        valid = np.asarray(mask, dtype=bool)
+        if valid.shape != r.shape[:2]:
+            raise ValueError("SSIM mask must match the image dimensions")
+        if not valid.any():
+            raise ValueError("SSIM mask has no valid pixels")
+        weight = np.maximum(filt(valid.astype(np.float64)), 1e-12)
+
     ssim_channels = []
     for c in range(r.shape[-1]):
         x = r[..., c]
         y = t[..., c]
-        mu_x = filt(x)
-        mu_y = filt(y)
+        if valid is None:
+            mu_x = filt(x)
+            mu_y = filt(y)
+            ex2, ey2, exy = filt(x * x), filt(y * y), filt(x * y)
+        else:
+            # Avoid propagating invalid values through multiplication by zero.
+            x_valid, y_valid = np.where(valid, x, 0), np.where(valid, y, 0)
+            mu_x = filt(x_valid) / weight
+            mu_y = filt(y_valid) / weight
+            ex2 = filt(x_valid * x_valid) / weight
+            ey2 = filt(y_valid * y_valid) / weight
+            exy = filt(x_valid * y_valid) / weight
         mu_x2 = mu_x * mu_x
         mu_y2 = mu_y * mu_y
         mu_xy = mu_x * mu_y
-        sigma_x2 = filt(x * x) - mu_x2
-        sigma_y2 = filt(y * y) - mu_y2
-        sigma_xy = filt(x * y) - mu_xy
+        sigma_x2 = ex2 - mu_x2
+        sigma_y2 = ey2 - mu_y2
+        sigma_xy = exy - mu_xy
         ssim_map = (((2 * mu_xy + C1) * (2 * sigma_xy + C2)) /
                     ((mu_x2 + mu_y2 + C1) * (sigma_x2 + sigma_y2 + C2)))
-        ssim_channels.append(ssim_map)
+        ssim_channels.append(ssim_map if valid is None else ssim_map[valid])
     return float(np.mean(ssim_channels))

@@ -791,3 +791,36 @@ def test_eta_max_scale_is_independent_of_int32_fixed_point(gpu_device) -> None:
     factors = tuple(int(getattr(b.structure, f"split_factor_{ax}").to_numpy().view(np.uint32)[0])
                     for ax in ("x", "y", "z"))
     assert factors == (2, 2, 1)
+
+
+def test_structure_score_ignores_masked_samples(gpu_device):
+    """Masked pixels cast no split/prune votes; unmasked scoring remains active."""
+    import slangpy as spy
+
+    p = _setup(gpu_device)
+    cam = simple_camera(width=64, height=64, eye=(0., 0., 0.),
+                        target=(0., 0., 1.), up=(0., 1., 0.), fovy_degrees=60.)
+    _one_gaussian(p, scale=.01)
+    p.rasterize(cam)
+    field = np.zeros((64, 64, 4), dtype=np.float32)
+    field[..., 0] = .25
+    tex = p.device.create_texture(
+        type=spy.TextureType.texture_2d, format=spy.Format.rgba32_float, width=64, height=64,
+        usage=spy.TextureUsage.shader_resource | spy.TextureUsage.unordered_access)
+    tex.copy_from_numpy(field)
+    mask = np.zeros((64, 64, 4), dtype=np.float32)
+    mask_texture = p.device.create_texture(
+        type=spy.TextureType.texture_2d, format=spy.Format.rgba32_float, width=64, height=64,
+        usage=spy.TextureUsage.shader_resource | spy.TextureUsage.unordered_access)
+    mask_texture.copy_from_numpy(mask)
+    p.structure_densifier.clear_scores()
+    p.structure_densifier.accumulate_scores(tex, p.rasterizer.camera_buffer, pass_idx=0,
+                                            validity_image=mask_texture)
+    p.runtime.wait_for_idle()
+    assert _read_eta(p, 1)['n_total'][0] == 0
+    mask[..., 3] = 1.
+    mask_texture.copy_from_numpy(mask)
+    p.structure_densifier.accumulate_scores(tex, p.rasterizer.camera_buffer, pass_idx=0,
+                                            validity_image=mask_texture)
+    p.runtime.wait_for_idle()
+    assert _read_eta(p, 1)['n_total'][0] == 1

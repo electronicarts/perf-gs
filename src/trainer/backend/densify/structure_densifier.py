@@ -52,12 +52,14 @@ class StructureDensifier(Densifier):
                  split: StructureSplitResources, gradients: GradientResources,
                  raster: RasterResources, sh: SphericalHarmonicsResources | None,
                  scan: PrefixScan, arena: ArenaCommitter, opacity: OpacityReset,
-                 width: int, height: int, capacity: int) -> None:
+                 width: int, height: int, capacity: int,
+                 ref_pixels: float | None = None) -> None:
         super().__init__(
             commands, kernels, primitive=primitive, adam=adam, resources=resources,
             eta=eta, sh=sh, scan=scan, arena=arena, width=width, height=height,
-            capacity=capacity,
+            capacity=capacity, ref_pixels=ref_pixels,
         )
+        self._kernels = kernels
         self._eta: EtaResources = eta
         self._fixed_point = fixed_point_format(kernels.session)
         self._split_resources = split
@@ -74,18 +76,24 @@ class StructureDensifier(Densifier):
 
     def accumulate_scores(self, structure_tensor: spy.Texture, camera: spy.Buffer,
                           pass_idx: int, opacity_threshold: float = 0.05,
-                          per_view_grad_thresh: float = 0.0) -> None:
+                          per_view_grad_thresh: float = 0.0,
+                          validity_image: spy.Texture | None = None) -> None:
         """Fold this view's eta sample into the accumulators.
 
         Must run after the backward and before the statistics accumulation clears the screen
         gradient. The opacity/gradient gates matter: ungated, densification explodes.
         """
-        self._dispatch(self._k.score, "score_structure_aware",
+        masked = validity_image is not None
+        kernel = (self._kernels.kernel("densify/score_structure_aware_masked.slang", "scoreStructureAware")
+                  if masked else self._k.score)
+        extra = dict(validity_image=validity_image) if masked else {}
+        self._dispatch(kernel, "score_structure_aware",
             thread_count=[self._capacity, 1, 1],
             gaussians=self._primitive.values.storage,
             num_gaussians_counter=self._primitive.active_count.storage,
             camera=camera,
             structure_tensor=structure_tensor,
+            **extra,
             tile_count_per_gaussian=self._raster_resources.tile_count_per_gaussian.storage,
             grad_2d_x_iter=self._gradient_resources.screen_x.storage,
             grad_2d_y_iter=self._gradient_resources.screen_y.storage,

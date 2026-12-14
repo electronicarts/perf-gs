@@ -139,6 +139,37 @@ def test_removal_cost_matches_rendering_without_each_splat(gpu_device) -> None:
     np.testing.assert_allclose(pipeline.primitives.read()["mean"], scene["means"][keep])
 
 
+def test_removal_cost_excludes_invalid_pixels(gpu_device) -> None:
+    pipeline = _pipeline(gpu_device)
+    camera = simple_camera(width=SIZE, height=SIZE, eye=(0.0, 0.0, 0.0),
+                           target=(0.0, 0.0, 1.0), up=(0.0, 1.0, 0.0),
+                           fovy_degrees=60.0)
+    scene = _splats([0.0, 0.1], [2.0, 3.0], [0.65, 0.4])
+
+    def render(keep):
+        pipeline.set_primitive_from_numpy(**{k: v[keep] for k, v in scene.items()})
+        pipeline.render(camera)
+        return pipeline.read_output_image()[..., :3].astype(np.float64)
+
+    omissions = [render([1]), render([0])]
+    image = render([0, 1])
+    valid = np.zeros((SIZE, SIZE), dtype=bool)
+    valid[:, :SIZE // 2] = True
+    target = np.zeros((SIZE, SIZE, 4), dtype=np.float32)
+    target[..., 3] = valid
+    texture = pipeline.targets.create(target)
+    pipeline.densify_stats.clear()
+    for phase in range(16):
+        pipeline.removal_pruner.record(phase, 1.0, target=texture, masked=True)
+    pipeline.runtime.wait_for_idle()
+    expected = [np.sum((image[valid] - omitted[valid]) ** 2) for omitted in omissions]
+    fmt = fixed_point_format(pipeline.device)
+    scores = np.frombuffer(pipeline.buffers.densification.blend_weight.to_numpy().tobytes(),
+                           dtype=fmt.dtype)[:2]
+    scale = 16384.0 if fmt.dtype == np.int32 else float(2**30)
+    np.testing.assert_allclose(scores / scale, expected, atol=2e-2, rtol=5e-3)
+
+
 def test_removal_cost_int32_matches_omission_and_saturates(gpu_device) -> None:
     import slangpy as spy
     from trainer.backend.compute.device import SHADERS_DIR

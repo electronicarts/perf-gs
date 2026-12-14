@@ -52,6 +52,7 @@ class Densifier(ComputePass):
         width: int,
         height: int,
         capacity: int,
+        ref_pixels: float | None = None,
     ) -> None:
         super().__init__(commands, kernels)
         self._primitive = primitive
@@ -63,6 +64,7 @@ class Densifier(ComputePass):
         self._arena = arena
         self._width = width
         self._height = height
+        self._ref_pixels = float(width * height) if ref_pixels is None else float(ref_pixels)
         self._capacity = capacity
 
     def compact_mask(self, mask) -> None:
@@ -73,7 +75,7 @@ class Densifier(ComputePass):
 
     def _grad_threshold_internal(self, grad_thresh: float) -> float:
         # The screen gradient sums an un-normalized per-pixel loss, so scale by W * H * channels.
-        return grad_thresh * (self._width * self._height * 3.0)
+        return grad_thresh * (self._ref_pixels * 3.0)
 
     def _snapshot_count(self, src: spy.NDBuffer, dst: spy.NDBuffer) -> None:
         self._dispatch(

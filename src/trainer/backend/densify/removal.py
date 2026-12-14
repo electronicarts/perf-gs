@@ -42,6 +42,7 @@ class RemovalPruner(ComputePass):
         capacity: int,
     ) -> None:
         super().__init__(commands, kernels)
+        self._kernels = kernels
         self._fixed_point = fixed_point_format(kernels.session)
         self._rasterizer = rasterizer
         self._raster = raster
@@ -50,18 +51,22 @@ class RemovalPruner(ComputePass):
         self._densifier = densifier
         self._capacity = capacity
 
-    def record(self, step: int, hardness: float) -> None:
+    def record(self, step: int, hardness: float, *, target=None, masked: bool = False) -> None:
         raster = self._raster
+        kernel = (self._kernels.kernel("densify/removal_cost_masked.slang", "accumulateRemovalCost")
+                  if masked else self._k.accumulate)
+        extra = dict(target=target if target is not None else raster.output_image) if masked else {}
         self._dispatch(
-            self._k.accumulate, "removal_cost",
-            thread_count=[(self._rasterizer.width + 3) // 4,
-                          (self._rasterizer.height + 3) // 4, 1],
+            kernel, "removal_cost",
+            thread_count=[(self._rasterizer.active_width + 3) // 4,
+                          (self._rasterizer.active_height + 3) // 4, 1],
             camera=self._rasterizer.camera_buffer,
             blend_data=raster.blend_data.storage,
             tile_start=raster.tile_start.storage,
             sorted_ids=self._rasterizer.sorted_values.storage,
             processed=raster.gaussian_count_per_pixel,
             image=raster.output_image,
+            **extra,
             scores=self._scores.storage,
             phase=(13 * step) % 16,
             hardness=hardness,

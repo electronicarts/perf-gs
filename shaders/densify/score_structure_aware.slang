@@ -1,5 +1,13 @@
 // Copyright (c) 2026 Electronic Arts Inc. All rights reserved.
 
+#ifndef VALIDITY_MASK_ENABLED
+#define VALIDITY_MASK_ENABLED 0
+#endif
+
+#if VALIDITY_MASK_ENABLED
+#include "../common/validity.slang"
+#endif
+
 #include "../common/types.slang"
 #include "../common/math.slang"
 #include "../primitives/gaussian/project.slang"
@@ -56,6 +64,23 @@ float3 _sample_structure_bilinear(Texture2D<float4> tex, float2 p, uint2 dim)
     return acc;
 }
 
+#if VALIDITY_MASK_ENABLED
+// The tensor sample is bilinear; exclude its four texels and their Sobel
+// neighbours if any are outside the real image or masked out.
+bool _valid_structure_sample(Texture2D<float4> mask_image, float2 p, uint2 dim)
+{
+    int2 base = int2(floor(p));
+    for (int dy = -1; dy <= 2; ++dy)
+        for (int dx = -1; dx <= 2; ++dx)
+        {
+            int2 q = base + int2(dx, dy);
+            if (q.x < 0 || q.y < 0 || q.x >= int(dim.x) || q.y >= int(dim.y)) return false;
+            if (isInvalidAlpha(mask_image.Load(int3(q, 0)).a)) return false;
+        }
+    return true;
+}
+
+#endif
 // Top eigenvalue of the packed symmetric 2x2 tensor (Sxx, Sxy, Syy).
 float _principal_eigenvalue(float3 s)
 {
@@ -73,6 +98,9 @@ void scoreStructureAware(
     StructuredBuffer<uint> num_gaussians_counter,
     StructuredBuffer<CameraData> camera,
     Texture2D<float4> structure_tensor,
+#if VALIDITY_MASK_ENABLED
+    Texture2D<float4> validity_image,
+#endif
     StructuredBuffer<uint> tile_count_per_gaussian,
     StructuredBuffer<fixed_t> grad_2d_x_iter,
     StructuredBuffer<fixed_t> grad_2d_y_iter,
@@ -143,6 +171,10 @@ void scoreStructureAware(
 
     uint2 dim;
     structure_tensor.GetDimensions(dim.x, dim.y);
+#if VALIDITY_MASK_ENABLED
+    if (!_valid_structure_sample(validity_image, mean_px, uint2(frame_dim)) ||
+        !_valid_structure_sample(validity_image, sample_px, uint2(frame_dim))) return;
+#endif
     float3 sbar = _sample_structure_bilinear(structure_tensor, sample_px, dim);
 
     float lambda1 = _principal_eigenvalue(sbar);

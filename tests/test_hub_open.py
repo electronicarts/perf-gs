@@ -230,6 +230,40 @@ def test_startup_opens_an_explicit_scene_once(scene, monkeypatch):
     assert loaded == ([scene] if scene else [])
 
 
+def test_camera_settings_invalidate_scene_cache(tmp_path, monkeypatch):
+    _, hub = hub_for_one_request(monkeypatch)
+    images = tmp_path / "images"
+    images.mkdir()
+    dataset = SimpleNamespace(downsample=1, image_dir=images, images=[])
+    monkeypatch.setattr(hub_module, "_find_sparse_dir", lambda path: (None, None))
+    hub._scene_cache = hub._colmap_key(tmp_path, dataset), dataset
+    assert hub._cached_colmap(tmp_path) is dataset
+    hub.app.args.fisheye_layout = "five"
+    assert hub._cached_colmap(tmp_path) is None
+    hub._scene_cache = hub._colmap_key(tmp_path, dataset), dataset
+    hub.app.args.pano_fov = 100.0
+    assert hub._cached_colmap(tmp_path) is None
+
+
+def test_fisheye_boundary_cache_depends_on_source_images(tmp_path, monkeypatch):
+    _, hub = hub_for_one_request(monkeypatch)
+    images = tmp_path / 'images'
+    (images / 'camera').mkdir(parents=True)
+    source = images / 'camera' / 'frame.png'
+    source.write_bytes(b'first')
+    entry = SimpleNamespace(disk_name='camera/frame.png', remap=SimpleNamespace(valid_mask=True))
+    dataset = SimpleNamespace(downsample=1, image_dir=images, images=[entry])
+    monkeypatch.setattr(hub_module, '_find_sparse_dir', lambda path: (None, None))
+    hub.app.args.fisheye_layout = 'five'
+    hub._scene_cache = hub._colmap_key(tmp_path, dataset), dataset
+    assert hub._cached_colmap(tmp_path) is dataset
+    source.write_bytes(b'a different source image')
+    assert hub._cached_colmap(tmp_path) is None
+    hub._scene_cache = hub._colmap_key(tmp_path, dataset), dataset
+    hub.app.args.fisheye_auto_mask = False
+    assert hub._cached_colmap(tmp_path) is None
+
+
 def test_linux_dialog_falls_back_to_zenity_on_unimplemented(tmp_path, monkeypatch):
     monkeypatch.setattr(hub_module.sys, "platform", "linux")
     monkeypatch.setattr(hub_module.shutil, "which",

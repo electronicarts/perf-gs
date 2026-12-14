@@ -182,6 +182,18 @@ class TrainingApplication:
             print("[auto-lens] " + json.dumps(dict(beta=strength, fit_contrasts=count,
                                                   total_wall_s=time.perf_counter() - start)), flush=True)
 
+    def export_projected_views_only(self) -> None:
+        """Export projections without creating a GPU device or initializing training."""
+        from trainer.data.colmap import load_colmap
+        from trainer.data.projected_views import export_projected_views
+
+        args = self.args
+        scene = load_colmap(args.scene, width=args.width, height=args.height,
+                            downsample=args.downsample, init_opacity=args.init_opacity,
+                            fisheye_layout=args.fisheye_layout, fisheye_auto_mask=args.fisheye_auto_mask,
+                            pano_layout=args.pano_layout, pano_fov=args.pano_fov)
+        export_projected_views(scene, self.paths.root / "projected_views", use_alpha=args.w_alpha > 0)
+
     def start_training(self) -> None:
         self.prepare_training_context()
         self.run_with_viewer(self.run_training_and_post)
@@ -383,6 +395,9 @@ class TrainingApplication:
 
     def _prepare_target_dataset(self) -> None:
         scene = self._sceneContext
+        if self.args.w_alpha > 0 and any(e.remap is not None and e.remap.valid_mask is not None
+                                             for e in scene.colmapScene.images):
+            raise ValueError("five-view fisheye validity masks cannot be combined with --w-alpha")
         self.targets = TargetDataset(
             scene=scene.colmapScene,
             width=scene.width,
@@ -391,6 +406,10 @@ class TrainingApplication:
         )
         if self.args.write_ground_truths:
             self.targets.write_ground_truths(self.paths.cameras)
+        if getattr(self.args, "export_projected_views", False):
+            from trainer.data.projected_views import export_projected_views
+            export_projected_views(scene.colmapScene, self.paths.root / "projected_views",
+                                   images=self.targets.srgb)
 
     def _create_device(self) -> None:
         """Create the GPU device and shared queue lock.
@@ -429,17 +448,20 @@ class TrainingApplication:
         self._stream_targets = args.image_residency == "stream"
         structure = self._densify_mode == DensificationMode.STRUCTURE_AWARE
         module = _module_for_reflection(self.device, session)
+        train_pixels = sum(
+            scene.colmapScene.images[i].camera.image_size[0]
+            * scene.colmapScene.images[i].camera.image_size[1]
+            for i in scene.train_indices
+        )
         target_bytes = 0 if self._stream_targets else (
-            len(scene.train_indices) * scene.width * scene.height
-            * (4 + (8 if structure else 0)))
+            train_pixels * (4 + (8 if structure else 0)))
         ppisp_view_count = len(scene.train_indices) if self._config.ppisp else 0
 
         def cost(capacity: int) -> int:
             shape = {"max_splats": capacity, "width": scene.width,
                      "height": scene.height, "sh_degree": args.sh_degree}
-            total = estimate_pipeline_bytes(
-                module, structure_aware=structure, max_sort_pairs=args.max_sort_pairs,
-                ppisp_view_count=ppisp_view_count, **shape)
+            total = estimate_pipeline_bytes(module, structure_aware=structure, max_sort_pairs=args.max_sort_pairs,
+                                            ppisp_view_count=ppisp_view_count, **shape)
             if not args.no_viewer:
                 total += estimate_pipeline_bytes(module, viewer_only=True, **shape)
             return total + target_bytes
@@ -476,7 +498,8 @@ class TrainingApplication:
         resident_fields = (self._densify_mode == DensificationMode.STRUCTURE_AWARE
                            and not self._stream_targets)
         bytes_per_pixel = 4 + (8 if resident_fields else 0)
-        planned_bytes = len(indices) * self._sceneContext.width * self._sceneContext.height * bytes_per_pixel
+        total_pixels = sum(targets[i].shape[0] * targets[i].shape[1] for i in indices)
+        planned_bytes = total_pixels * bytes_per_pixel
         where = "host RAM" if self._stream_targets else "GPU"
         print(f"[memory] {len(indices)} training targets"
               f"{'/structure fields' if resident_fields else ''} on {where}: "
@@ -507,7 +530,10 @@ class TrainingApplication:
             return dict.fromkeys(scene.train_indices, builder)
         started = time.time()
         fields = builder.build_textures(
-            {i: self.target_textures[i] for i in scene.train_indices})
+            {i: self.target_textures[i] for i in scene.train_indices},
+            masked_indices={i for i in scene.train_indices
+                            if scene.colmapScene.images[i].remap is not None
+                            and scene.colmapScene.images[i].remap.valid_mask is not None})
         print(f"[SAD] computed {len(fields)} structure fields on GPU "
               f"in {time.time() - started:.1f}s", flush=True)
         return fields
@@ -830,13 +856,8 @@ class TrainingLoop:
         self.paths = paths
 
         rng = np.random.default_rng(args.seed)
-        self.sampler = CameraSampler(
-            args.sample_mode,
-            scene.train_indices,
-            scene.test_indices,
-            args.seed,
-            rng,
-        )
+        self.sampler = CameraSampler(args.sample_mode, scene.train_indices,
+                                     scene.test_indices, args.seed, rng)
         self.schedule = TrainingSchedule(config.schedule)
         growth_end = config.schedule.densify_to
         schedule_steps = config.schedule.optimization_steps
@@ -1003,7 +1024,9 @@ class TrainingLoop:
         )
 
     def _prepare_iteration(self, context: IterationContext) -> None:
-        self.runtime.pipeline.targets.select(self.target_textures[context.camera_index])
+        remap = context.camera_entry.remap
+        self.runtime.pipeline.targets.select(self.target_textures[context.camera_index],
+                                             masked=remap is not None and remap.valid_mask is not None)
 
         if context.step_number == 1:
             print(f"[determinism] iter 1 cam_idx={context.camera_index} (should match across same-seed runs)")
@@ -1048,7 +1071,10 @@ class TrainingLoop:
         if step in self.image_prune_steps:
             if step == self.image_prune_steps.start:
                 pipeline.densify_stats.clear()  # reuse the now-idle blend-weight buffer
-            pipeline.removal_pruner.record(step, context.iteration_contextual_variables.hardness_value)
+            remap = context.camera_entry.remap
+            masked = remap is not None and remap.valid_mask is not None
+            pipeline.removal_pruner.record(step, context.iteration_contextual_variables.hardness_value,
+                                           target=pipeline.targets.active, masked=masked)
             if step + 1 == self.image_prune_steps.stop:
                 stats = pipeline.removal_pruner.prune(self.args.final_splat_fraction)
                 self.gaussian_count = stats["final_count"]
@@ -1220,7 +1246,11 @@ def main() -> None:
     with ErrorLog(app.paths.root / "errors.log") as errors:
         app.error_log = errors
         try:
-            if app.args.hub:
+            if app.args.export_projected_views_only:
+                if app.args.hub:
+                    raise ValueError("--export-projected-views-only cannot be combined with --hub")
+                app.export_projected_views_only()
+            elif app.args.hub:
                 from trainer.frontend.hub import TrainingHub
                 TrainingHub(app).run()
             else:

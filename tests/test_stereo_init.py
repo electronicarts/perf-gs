@@ -94,3 +94,38 @@ def test_scene_stereo_budget_respects_requested_capacity(plane_scene, capacity, 
         assert seed_from_stereo(baseline, context.train_indices) > 0
         for key, actual in points.items():
             np.testing.assert_array_equal(actual, baseline.initial_points[key])
+
+
+def _add_plane_masks(scene, tmp_path, masked_index=None, partial=False):
+    from trainer.data.camera_models import RemapTransform
+
+    y, x = np.mgrid[:384, :512].astype(np.float32)
+    for index in (0, 2, 3):
+        entry = scene.images[index]
+        image = cv2.imread(str(tmp_path / entry.image_name))
+        height, width = image.shape[:2]
+        mask = np.ones((height, width), dtype=np.uint8)
+        if partial:
+            mask[:, :width // 2] = 0
+        if index == masked_index:
+            mask[:] = 0
+        valid = cv2.resize(mask, (512, 384), interpolation=cv2.INTER_NEAREST).astype(bool)
+        entry.remap = RemapTransform((512, 384), x, y, valid_mask=valid)
+
+
+@pytest.mark.parametrize('masked_index', [0, 2, 3])
+def test_stereo_rejects_masks_in_any_of_three_views(plane_scene, tmp_path, masked_index):
+    _add_plane_masks(plane_scene, tmp_path, masked_index)
+    assert seed_from_stereo(plane_scene, [0, 2, 3], limit=512) == 0
+
+
+def test_stereo_seeds_inside_all_three_masks(plane_scene, tmp_path):
+    _add_plane_masks(plane_scene, tmp_path, partial=True)
+    count = seed_from_stereo(plane_scene, [0, 2, 3], limit=512)
+    assert count > 0
+    points = plane_scene.initial_points['means'][1:]
+    for index in (0, 2, 3):
+        camera = plane_scene.images[index].camera
+        xyz = points @ camera.view_matrix[:3, :3].T + camera.view_matrix[:3, 3]
+        u = (camera.proj_matrix[0, 0] * xyz[:, 0] / xyz[:, 2] + camera.proj_matrix[0, 2] + 1) / 2
+        assert np.all(u > .5)

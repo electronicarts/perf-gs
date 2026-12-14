@@ -51,9 +51,13 @@ class DensifyStatistics(ComputePass):
             blend_weight_accum=r.blend_weight.storage,
             max_splats=self._capacity)
 
-    def accumulate(self) -> None:
+    def accumulate(self, *, width: int | None = None, height: int | None = None) -> None:
         """Fold this step's screen gradient into the window and reset it."""
         r = self.resources
+        frame = self._frame if (width is None and height is None) else spy.float2(
+            self._frame.x if width is None else width,
+            self._frame.y if height is None else height,
+        )
         self._dispatch(self._k.accumulate, "accumulate_iter",
             thread_count=[self._capacity, 1, 1],
             grad_2d_x_iter=self._gradients.screen_x.storage,
@@ -62,7 +66,7 @@ class DensifyStatistics(ComputePass):
             visibility_count_accum=r.visibility_count.storage,
             num_gaussians_counter=self._primitive.active_count.storage,
             cluster_visible=self._cluster_visible.storage,
-            frame_dim=self._frame,
+            frame_dim=frame,
             max_splats=self._capacity)
 
     def read(self) -> dict[str, np.ndarray]:

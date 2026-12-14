@@ -50,14 +50,25 @@ def test_training_resolution_uses_benchmark_pyramid(tmp_path, root, scene, reque
     assert dataset.images[0].camera.image_size == (100 // expected, 80 // expected)
 
 
-def test_mixed_camera_sizes_load_at_the_most_common_size(tmp_path) -> None:
+def test_mixed_camera_sizes_preserve_native_resolution_and_canvas(tmp_path) -> None:
     scene = _write_scene(tmp_path / "recon")
 
     dataset = load_colmap(scene)
 
     assert len(dataset.images) == len(VIEWS)
-    # 3 of 4 views are 100x80, so that is the render target — those three are then
-    # read off disk with no resampling at all.
+    assert not dataset.uniform_resolution
+    assert dataset.max_image_size == (100, 80)
+    by_name = {e.image_name: e.camera.image_size for e in dataset.images}
+    for name, native_w, native_h, _fx in VIEWS:
+        assert by_name[name] == (native_w, native_h)
+
+
+def test_mixed_camera_sizes_can_still_force_uniform_resolution(tmp_path) -> None:
+    scene = _write_scene(tmp_path / "recon")
+
+    dataset = load_colmap(scene, width=100, height=80)
+
+    assert dataset.uniform_resolution
     assert {tuple(e.camera.image_size) for e in dataset.images} == {(100, 80)}
 
 

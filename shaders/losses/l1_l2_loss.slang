@@ -1,5 +1,13 @@
 // Copyright (c) 2026 Electronic Arts Inc. All rights reserved.
 
+#ifndef VALIDITY_MASK_ENABLED
+#define VALIDITY_MASK_ENABLED 0
+#endif
+
+#if VALIDITY_MASK_ENABLED
+#include "../common/validity.slang"
+#endif
+
 // L1 (+ optional L2) photometric loss gradient with optional alpha supervision, in sRGB as in 3DGS.
 // Sum-over-pixels convention (no 1/N), matching the backward rasterizer's accumulation.
 
@@ -35,6 +43,13 @@ void computeLossGrad(
 
     float4 rendered = output_image[p];
     float4 target = target_image[p];
+#if VALIDITY_MASK_ENABLED
+    if (isInvalidAlpha(target.a))
+    {
+        dL_dC[p] = float4(0.0);
+        return;
+    }
+#endif
 
     float3 C = rendered.rgb;
     float3 T = target.rgb;   // sRGB, compared directly (no linearization)

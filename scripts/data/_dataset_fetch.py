@@ -6,8 +6,10 @@ Uses certifi's CA bundle when installed; TLS verification is never disabled.
 """
 from __future__ import annotations
 
+import hashlib
 import shutil
 import ssl
+import tarfile
 import urllib.error
 import urllib.request
 import zipfile
@@ -85,6 +87,32 @@ def stream_to_file(url: str, dest: Path) -> None:
     part.replace(dest)
 
 
+def sha256_file(path: Path) -> str:
+    """Return the lowercase hexadecimal SHA-256 digest of ``path``."""
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(DOWNLOAD_CHUNK):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def extract_tar_safely(tar_path: Path, staging: Path) -> None:
+    """Extract a ``.tar`` archive into ``staging``, rejecting links and path escapes."""
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True)
+    root = staging.resolve()
+    with tarfile.open(tar_path) as archive:
+        members = archive.getmembers()
+        for member in members:
+            if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+                raise RuntimeError(f"refusing unsafe tar entry: {member.name}")
+            target = (root / member.name).resolve()
+            if not target.is_relative_to(root):
+                raise RuntimeError(f"refusing tar path escape: {member.name}")
+        archive.extractall(root, members=members)
+
+
 def _archive_root(staging: Path) -> Path:
     """The dir in ``staging`` holding the extracted folders (zip root or its single top-level folder)."""
     entries = [p for p in staging.iterdir() if p.name != "__MACOSX"]
@@ -102,9 +130,13 @@ def extract_and_place(zip_path: Path, staging: Path, target: Path, *,
     if staging.exists():
         shutil.rmtree(staging)
     staging.mkdir(parents=True)
+    root = staging.resolve()
     print(f"  extracting {zip_path.name} ...")
     with zipfile.ZipFile(zip_path) as archive:
-        archive.extractall(staging)
+        for member in archive.namelist():
+            if not (root / member).resolve().is_relative_to(root):
+                raise RuntimeError(f"refusing zip path escape: {member}")
+        archive.extractall(root)
 
     keep = set(only) if only is not None else None
     target.mkdir(parents=True, exist_ok=True)

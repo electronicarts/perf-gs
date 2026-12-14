@@ -26,6 +26,7 @@ CHOICE = "choice"
 
 # Panel groups in display order (explicit, rather than sorting SETTINGS by group).
 GROUPS: tuple[tuple[str, str], ...] = (
+    ("camera", "CAMERAS"),
     ("schedule", "SCHEDULE"),
     ("densify", "DENSIFICATION"),
     ("loss", "LOSS"),
@@ -120,6 +121,22 @@ PRESETS["quality+"] = {**PRESETS["quality"], "iters": 0}
 
 
 SETTINGS: tuple[Setting, ...] = (
+    Setting("fisheye_layout", "fisheye projection", "camera", str, default="single",
+            choices=("single", "five"),
+            about="Use one rectified view or multiple perspective views per fisheye image.",
+            help="fisheye: single rectified view or multi-view pinhole projection"),
+    Setting("fisheye_auto_mask", "detect lens boundary", "camera", bool, default=True,
+            about="Detect a stable elliptical image boundary across source frames. "
+                  "If detection is uncertain, use the projection mask alone.",
+            help="detect and mask a stable elliptical fisheye boundary (default: enabled)"),
+    Setting("pano_layout", "panorama projection", "camera", str, default="cubemap",
+            choices=("cubemap", "no_nadir", "horizon", "rings"),
+            about="Perspective views for equirectangular COLMAP images.",
+            help="layout for equirectangular COLMAP images: cubemap, no_nadir, horizon, or rings"),
+    Setting("pano_fov", "panorama view FOV", "camera", float, default=90.0,
+            minimum=20.0, maximum=135.0, speed=1.0, fmt="%.1f",
+            about="Field of view in degrees for each equirectangular perspective view.",
+            help="virtual pinhole field of view in degrees for equirectangular panoramas"),
     Setting(PRESET, "preset", "perf", str, default="balanced", choices=tuple(PRESETS),
             about="Ultrafast samples fewer gradients. Quality fits a larger model. "
                   "Quality+ refines it until training-view improvement levels off.",

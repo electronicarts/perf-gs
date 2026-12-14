@@ -157,3 +157,126 @@ def test_ssim_grad_matches_reference(gpu_device, size: tuple[int, int]):
     # SSIM stats blow up near flat regions (D -> C2), so use a rel tolerance
     # with an absolute floor. Float32 shader vs float64 reference.
     np.testing.assert_allclose(dL_dC_gpu, dL_dC_ref, rtol=2e-3, atol=2e-4)
+
+
+@pytest.mark.parametrize('weight', [0.0, 0.2])
+def test_masked_loss_ignores_invalid_pixels(gpu_device, weight):
+    device = gpu_device
+    width, height = 24, 24
+    pipeline = TestPipeline(device=device, width=width, height=height, max_splats=16,
+                            loss_config=LossConfig(ssim_weight=weight))
+    pipeline.set_primitive_from_numpy(**_scene())
+    camera = simple_camera(width=width, height=height, eye=(0., 0., 0.),
+                           target=(0., 0., 1.), up=(0., 1., 0.), fovy_degrees=60.)
+    mask = np.ones((height, width), np.float32)
+    mask[5:18, :9] = 0
+    rgba = np.dstack((_target(height, width), mask))
+    gradients = []
+    for value in (0., 1.):
+        rgba[mask == 0, :3] = value
+        pipeline.targets.select(pipeline.targets.create(rgba), masked=True)
+        pipeline.forward_and_loss(camera)
+        device.wait_for_idle()
+        gradients.append(pipeline.buffers.loss.image_gradient.to_numpy().copy())
+    np.testing.assert_allclose(gradients[0], gradients[1], atol=1e-6)
+    np.testing.assert_array_equal(gradients[0][mask == 0], 0.)
+
+
+def test_masked_loss_uses_rgba8_validity_threshold(gpu_device):
+    pipeline = TestPipeline(device=gpu_device, width=24, height=24, max_splats=16,
+                            loss_config=LossConfig(ssim_weight=0.0))
+    pipeline.set_primitive_from_numpy(**_scene())
+    camera = simple_camera(width=24, height=24, eye=(0., 0., 0.),
+                           target=(0., 0., 1.), up=(0., 1., 0.), fovy_degrees=60.)
+    rgba = np.zeros((24, 24, 4), dtype=np.uint8)
+    rgba[..., :3] = 255
+    rgba[:, :12, 3] = 127
+    rgba[:, 12:, 3] = 128
+    pipeline.targets.select(pipeline.targets.create(rgba), masked=True)
+    pipeline.forward_and_loss(camera)
+    gpu_device.wait_for_idle()
+    gradient = pipeline.buffers.loss.image_gradient.to_numpy()[..., :3]
+    np.testing.assert_array_equal(gradient[:, :12], 0.0)
+    assert np.any(gradient[:, 12:] != 0.0)
+
+
+def _masked_ssim_components(x: np.ndarray, y: np.ndarray, mask: np.ndarray):
+    weights = np.outer(_gauss_1d(), _gauss_1d())
+    valid = mask[..., None].astype(np.float64)
+    weight_sum = _zero_pad_conv2d(valid, weights)
+    safe = np.maximum(weight_sum, 1e-12)
+    mx = _zero_pad_conv2d(x * valid, weights) / safe
+    my = _zero_pad_conv2d(y * valid, weights) / safe
+    vx = _zero_pad_conv2d(x * x * valid, weights) / safe - mx * mx
+    vy = _zero_pad_conv2d(y * y * valid, weights) / safe - my * my
+    cov = _zero_pad_conv2d(x * y * valid, weights) / safe - mx * my
+    a, b = 2 * mx * my + C1, 2 * cov + C2
+    c, d = mx * mx + my * my + C1, vx + vy + C2
+    return weights, valid, safe, mx, my, a, b, c, d
+
+
+def _masked_ssim_objective(x: np.ndarray, y: np.ndarray, mask: np.ndarray) -> float:
+    _, valid, _, _, _, a, b, c, d = _masked_ssim_components(x, y, mask)
+    return float(np.sum((1.0 - a * b / (c * d)) * valid))
+
+
+def _masked_ssim_gradient(x: np.ndarray, y: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    weights, valid, weight_sum, mx, my, a, b, c, d = _masked_ssim_components(x, y, mask)
+    dm = 2 * b * (my * c - mx * a) / (c * c * d)
+    dv = -a * b / (c * d * d)
+    dc = 2 * a / (c * d)
+    m1 = (dm - 2 * mx * dv - my * dc) / weight_sum * valid
+    m2 = (2 * dv) / weight_sum * valid
+    m3 = dc / weight_sum * valid
+    return -( _zero_pad_conv2d(m1, weights) + x * _zero_pad_conv2d(m2, weights)
+              + y * _zero_pad_conv2d(m3, weights)) * valid
+
+
+def test_masked_ssim_reference_gradient_matches_finite_differences():
+    rng = np.random.default_rng(2026)
+    x = rng.uniform(.15, .85, (15, 17, 3))
+    y = rng.uniform(.15, .85, (15, 17, 3))
+    mask = np.ones((15, 17), dtype=bool)
+    mask[:, :5] = False
+    mask[5:9, 8:12] = False
+    grad = _masked_ssim_gradient(x, y, mask)
+    epsilon = 1e-5
+    for row, col, channel in ((0, 5, 0), (6, 5, 1), (6, 7, 2), (7, 8, 0), (10, 14, 1)):
+        plus, minus = x.copy(), x.copy()
+        plus[row, col, channel] += epsilon
+        minus[row, col, channel] -= epsilon
+        numerical = (_masked_ssim_objective(plus, y, mask) - _masked_ssim_objective(minus, y, mask)) / (2 * epsilon)
+        np.testing.assert_allclose(grad[row, col, channel], numerical, rtol=2e-5, atol=1e-6)
+    np.testing.assert_array_equal(grad[~mask], 0.)
+
+
+@pytest.mark.parametrize('mask_kind', ['boundary', 'single', 'empty', 'all'])
+def test_masked_ssim_gradient_matches_valid_window_reference(gpu_device, mask_kind):
+    device = gpu_device
+    width, height = 24, 21
+    pipeline = TestPipeline(device=device, width=width, height=height, max_splats=16,
+                            loss_config=LossConfig(ssim_weight=1.0))
+    pipeline.set_primitive_from_numpy(**_scene())
+    camera = simple_camera(width=width, height=height, eye=(0., 0., 0.),
+                           target=(0., 0., 1.), up=(0., 1., 0.))
+    mask = np.ones((height, width), dtype=bool)
+    if mask_kind == 'boundary':
+        mask[:, :7] = False
+        mask[8:13, 12:16] = False
+    elif mask_kind == 'single':
+        mask[:] = False
+        mask[10, 12] = True
+    elif mask_kind == 'empty':
+        mask[:] = False
+    target = _target(height, width)
+    pipeline.targets.select(pipeline.targets.create(np.dstack((target, mask))), masked=True)
+    pipeline.forward_and_loss(camera)
+    device.wait_for_idle()
+    x = pipeline.buffers.raster.output_image.to_numpy()[..., :3].astype(np.float64)
+    # Upload quantizes in float32; promoting before multiplication changes
+    # rounding at half-integer values (for example 0.3 * 255).
+    y = np.clip(np.rint(target * np.float32(255.0)), 0, 255).astype(np.float64) / 255
+    actual = pipeline.buffers.loss.image_gradient.to_numpy()[..., :3]
+    expected = _masked_ssim_gradient(x, y, mask)
+    assert np.isfinite(actual).all()
+    np.testing.assert_allclose(actual, expected, rtol=3e-3, atol=5e-4)

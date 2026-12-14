@@ -57,12 +57,14 @@ class AdamOptimizer(ComputePass):
     def reset(self) -> None:
         self.step_count = 0
 
-    def record(self, lrs: AdamLRs, sh_degree: int) -> None:
+    def record(self, lrs: AdamLRs, sh_degree: int,
+               pixels_per_step: float | None = None) -> None:
         self.step_count += 1
         bc1 = 1.0 - _BETA1 ** float(self.step_count)
         bc2 = 1.0 - _BETA2 ** float(self.step_count)
         count = self._primitive.active_count
         args = self._adam.dispatch_args
+        pixels = self._pixels if pixels_per_step is None else float(pixels_per_step)
 
         self._dispatch(self._k.prepare_args, "adam_prepare_args",
             thread_count=[1, 1, 1],
@@ -86,7 +88,7 @@ class AdamOptimizer(ComputePass):
                     "bias_correction2": bc2,
                     "step": self.step_count,
                 },
-                pixels_per_step=self._pixels)
+                pixels_per_step=pixels)
 
         if self._sh is None:
             return
@@ -102,7 +104,7 @@ class AdamOptimizer(ComputePass):
                 lr_rest=lrs.sh_rest,
                 bias_correction1=bc1,
                 bias_correction2=bc2,
-                pixels_per_step=self._pixels,
+                pixels_per_step=pixels,
                 rest_floats=rest_floats,
                 active_rest_floats=active_rest,
                 max_splats=self._capacity,

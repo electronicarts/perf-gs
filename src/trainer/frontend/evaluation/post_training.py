@@ -16,6 +16,7 @@ from trainer.common.color import srgb_to_linear as _srgb_to_linear
 from trainer.backend.export import save_ply
 from trainer.common.metrics import psnr as _psnr_image, ssim as _ssim_image
 from trainer.frontend.evaluation.evaluation import render_all_cameras
+from trainer.frontend.evaluation.validity import view_validity
 from trainer.frontend.evaluation.psnr_plot import write_psnr_curve
 from trainer.frontend.run_control import Checkpoint, uninterrupted
 
@@ -85,14 +86,24 @@ def run_post_training(
             pipeline.render(entry.camera)
             # The render is sRGB (INRIA/gsplat/SADGS convention); sRGB PSNR is the paper metric.
             r_srgb = np.clip(pipeline.read_output_image()[..., :3], 0.0, 1.0)
-            t_srgb = targets_srgb[cam_i][..., :3]
-            mse_srgb = float(np.mean((r_srgb - t_srgb) ** 2))
+            target_image = targets_srgb[cam_i]
+            t_srgb = target_image[..., :3]
+            valid = view_validity(entry, target_image)
+            if valid is not None and not valid.any():
+                continue
+            r_valid = r_srgb if valid is None else r_srgb[valid]
+            t_valid = t_srgb if valid is None else t_srgb[valid]
+            mse_srgb = float(np.mean((r_valid - t_valid) ** 2))
 
             r_lin = _srgb_to_linear(r_srgb)
             t_lin = targets_linear(cam_i)
-            mse_lin = float(np.mean((r_lin - t_lin) ** 2))
+            r_lin_valid = r_lin if valid is None else r_lin[valid]
+            t_lin_valid = t_lin if valid is None else t_lin[valid]
+            mse_lin = float(np.mean((r_lin_valid - t_lin_valid) ** 2))
 
             mask = (t_srgb.sum(-1) > 0.05) | (r_srgb.sum(-1) > 0.05)
+            if valid is not None:
+                mask &= valid
             if mask.sum() > 0:
                 mse_srgb_mask = float(np.mean((r_srgb[mask] - t_srgb[mask]) ** 2))
                 total_mse_srgb_mask += mse_srgb_mask
@@ -106,19 +117,24 @@ def run_post_training(
                 "cam_idx": cam_i, "image_name": entry.image_name,
                 "in_test_split": cam_i in set(test_indices),
                 "mse_linear": mse_lin,
-                "psnr_linear": _psnr_image(r_lin, t_lin),
+                "psnr_linear": _psnr_image(r_lin_valid, t_lin_valid),
                 "mse_srgb": mse_srgb,
-                "psnr_srgb": _psnr_image(r_srgb, t_srgb),
-                "ssim_srgb": _ssim_image(r_srgb, t_srgb),
+                "psnr_srgb": _psnr_image(r_valid, t_valid),
+                "ssim_srgb": _ssim_image(r_srgb, t_srgb, mask=valid),
+                "valid_fraction": 1.0 if valid is None else float(valid.mean()),
                 "mse_srgb_masked": mse_srgb_mask,
                 "psnr_srgb_masked": (_psnr_image(r_srgb[mask], t_srgb[mask])
                                     if mask.sum() > 0 else 0.0),
             })
 
             checkpoint()
+        if not per_cam and scene.images:
+            raise ValueError("No valid pixels in evaluation views")
         test_set = set(test_indices)
         test_cams = [c for c in per_cam if c["cam_idx"] in test_set]
         train_cams = [c for c in per_cam if c["cam_idx"] not in test_set]
+        if test_indices and not test_cams:
+            raise ValueError("No valid pixels in held-out evaluation views")
 
         def mean_metric(cams, key):
             return float(np.mean([c[key] for c in cams])) if cams else 0.0
@@ -134,6 +150,8 @@ def run_post_training(
             "eval_holdout": bool(args.eval_holdout),
             "eval_holdout_stride": stride,
             "n_test_cams": len(test_cams),
+            "n_skipped_empty_views": len(scene.images) - len(per_cam),
+            "n_masked_views": sum(c["valid_fraction"] < 1.0 for c in per_cam),
             "n_train_cams": len(train_cams),
             # Same paper metric, other splits (train / all cams).
             "train_psnr_srgb": mean_metric(train_cams, "psnr_srgb"),
@@ -143,8 +161,8 @@ def run_post_training(
             # dB of mean MSE (pessimistic pooling): not the paper metric, hence the suffix.
             "test_psnr_srgb_db_of_mean_mse": db_of_mean_mse(
                 sum(c["mse_srgb"] for c in test_cams), len(test_cams)),
-            "all_psnr_srgb_db_of_mean_mse": db_of_mean_mse(total_mse_srgb, n_cams),
-            "all_psnr_linear_db_of_mean_mse": db_of_mean_mse(total_mse_lin, n_cams),
+            "all_psnr_srgb_db_of_mean_mse": db_of_mean_mse(total_mse_srgb, len(per_cam)),
+            "all_psnr_linear_db_of_mean_mse": db_of_mean_mse(total_mse_lin, len(per_cam)),
             "per_cam": per_cam,
             "n_cams": n_cams,
             "iters": completed_iters,
@@ -155,18 +173,18 @@ def run_post_training(
         }
         (run_dir / "final_psnr.json").write_text(json.dumps(summary, indent=2))
 
+        metric_label = "valid pixels" if summary["n_masked_views"] else "paper"
         if args.eval_holdout:
-            print(f"TEST PSNR sRGB (paper):  {summary['psnr_srgb']:6.2f} dB  "
-                f"<- mean of per-image dB over {summary['n_test_cams']} held-out views "
-                f"(compare to SAD-GS/3DGS table)")
-            print(f"TEST SSIM sRGB (paper):  {summary['ssim_srgb']:6.4f}     "
+            print(f"TEST PSNR sRGB ({metric_label}):  {summary['psnr_srgb']:6.2f} dB  "
+                f"<- mean of per-image dB over {summary['n_test_cams']} held-out views")
+            print(f"TEST SSIM sRGB ({metric_label}):  {summary['ssim_srgb']:6.4f}     "
                 f"<- mean of per-image SSIM, {summary['n_test_cams']} held-out views")
             print(f"train PSNR/SSIM sRGB:    {summary['train_psnr_srgb']:6.2f} dB / "
                 f"{summary['train_ssim_srgb']:.4f}  (mean per-image, {summary['n_train_cams']} train views)")
         else:
-            print(f"PSNR sRGB (paper):       {summary['psnr_srgb']:6.2f} dB  "
+            print(f"PSNR sRGB ({metric_label}):       {summary['psnr_srgb']:6.2f} dB  "
                 f"<- mean of per-image dB over all {n_cams} views (no holdout)")
-            print(f"SSIM sRGB (paper):       {summary['ssim_srgb']:6.4f}     "
+            print(f"SSIM sRGB ({metric_label}):       {summary['ssim_srgb']:6.4f}     "
                 f"<- mean of per-image SSIM over all {n_cams} views")
         print(f"PSNR sRGB masked:        {summary['psnr_srgb_masked']:6.2f} dB  <- honest silhouette (test split)")
         print(f"PSNR linear:             {summary['psnr_linear']:6.2f} dB  (test split, mean per-image)")

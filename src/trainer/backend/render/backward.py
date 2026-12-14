@@ -135,15 +135,15 @@ class RasterBackward(ComputePass):
                       hardness: float) -> None:
         k = self._k
         r, live = self._raster, self._backward
-        num_tiles = self._rasterizer.num_tiles
+        num_tiles = self._rasterizer.active_num_tiles
         if self.per_bucket:
             with self._marker_group("live_bucket_compaction"):
                 self._dispatch(k.tile_max_processed, "tile_max_processed",
                     thread_count=[num_tiles * TILE_AREA, 1, 1],
                     gaussian_count_per_pixel=r.gaussian_count_per_pixel,
                     live_bucket_count=live.live_bucket_count.storage,
-                    frame_dim_px=spy.uint2(self._rasterizer.width, self._rasterizer.height),
-                    num_tiles_x=self._rasterizer.num_tiles_x,
+                    frame_dim_px=spy.uint2(self._rasterizer.active_width, self._rasterizer.active_height),
+                    num_tiles_x=self._rasterizer.active_tiles_x,
                     num_tiles=num_tiles,
                     **stbn_kwargs)
                 self._scan.scan(n=num_tiles, in_buf=live.live_bucket_count,
@@ -208,8 +208,8 @@ class RasterBackward(ComputePass):
     def _record_per_pixel(self) -> None:
         r = self._raster
         self._dispatch(self._k.backward, "backward",
-            thread_count=[self._rasterizer.num_tiles_x * TILE_WIDTH,
-                          self._rasterizer.num_tiles_y * TILE_HEIGHT, 1],
+            thread_count=[self._rasterizer.active_tiles_x * TILE_WIDTH,
+                          self._rasterizer.active_tiles_y * TILE_HEIGHT, 1],
             gaussians=self._primitive.values.storage,
             projected_2d=r.projected_2d.storage,
             tile_start=r.tile_start.storage,

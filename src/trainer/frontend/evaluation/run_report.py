@@ -16,6 +16,7 @@ from PIL import Image
 from trainer.backend.memory.budget import allocated_bytes
 from trainer.common.metrics import psnr as psnr_image, ssim as ssim_image
 from trainer.frontend.run_control import Checkpoint, uninterrupted
+from trainer.frontend.evaluation.validity import view_validity
 
 if TYPE_CHECKING:
     import argparse
@@ -170,7 +171,7 @@ def evaluate_test_views(
     checkpoint: Checkpoint = uninterrupted,
 ) -> tuple[list[dict], dict]:
     """Per-view PSNR/SSIM over the held-out split, optionally dumping renders.
-    Metrics use the float render, not the PNG, so the 8-bit round trip cannot move a score."""
+    Metrics use float renders and exclude invalid pixels when a validity mask is present."""
     checkpoint()
     pipeline.runtime.wait_for_idle()
     if render_dir is not None:
@@ -190,20 +191,26 @@ def evaluate_test_views(
         pipeline.render(entry.camera)
         image = pipeline.read_output_image()
         rendered = np.clip(image[..., :3], 0.0, 1.0)
-        target = targets_srgb[cam_i][..., :3]
+        target_image = targets_srgb[cam_i]
+        target = target_image[..., :3]
+        valid = view_validity(entry, target_image)
+        if valid is not None and not valid.any():
+            continue
 
         record = {
             "cam_idx": int(cam_i),
             "image_name": entry.image_name,
-            "psnr_srgb": psnr_image(rendered, target),
-            "ssim_srgb": ssim_image(rendered, target),
+            "psnr_srgb": (psnr_image(rendered, target) if valid is None
+                          else psnr_image(rendered[valid], target[valid])),
+            "ssim_srgb": ssim_image(rendered, target, mask=valid),
+            "valid_fraction": 1.0 if valid is None else float(valid.mean()),
             "height": int(rendered.shape[0]),
             "width": int(rendered.shape[1]),
             **_overdraw(pipeline, image[..., 3]),
         }
         # Same float render as PSNR/SSIM, so all three metrics describe one image.
         record["lpips"] = (perceptual.lpips(rendered, target)
-                                if lpips_ready else None)
+                                if lpips_ready and (valid is None or valid.all()) else None)
         if render_dir is not None:
             name = f"cam_{cam_i:04d}.png"
             Image.fromarray((rendered * 255.0 + 0.5).astype(np.uint8),
@@ -212,6 +219,8 @@ def evaluate_test_views(
         per_view.append(record)
 
     checkpoint()
+    if test_indices and not per_view:
+        raise ValueError("No valid pixels in evaluation views")
 
     def _mean(key: str) -> float | None:
         values = [r[key] for r in per_view if r.get(key) is not None]
@@ -222,7 +231,7 @@ def evaluate_test_views(
         return float(np.std(values)) if values else None
 
     summary = {
-        # Paper metric: the mean of per-image scores over the held-out split.
+        # Mean of per-image scores; masked views use validity-normalized metrics.
         "psnr_srgb": _mean("psnr_srgb"),
         "ssim_srgb": _mean("ssim_srgb"),
         "lpips": _mean("lpips"),
@@ -233,6 +242,8 @@ def evaluate_test_views(
         "overdraw": {key: _mean(key) for key in
                      ("walk_mean", "walk_p99", "tile_pairs", "early_out_fraction")},
         "n_test_views": len(per_view),
+        "n_skipped_empty_views": len(test_indices) - len(per_view),
+        "n_masked_views": sum(r["valid_fraction"] < 1.0 for r in per_view),
         "n_lpips_views": sum(1 for r in per_view
                              if r.get("lpips") is not None),
         "renders_dir": (str(render_dir) if render_dir is not None else None),

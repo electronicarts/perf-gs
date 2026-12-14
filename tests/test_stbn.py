@@ -552,4 +552,3 @@ def test_fetch_retries_transient_network_errors(tmp_path, monkeypatch) -> None:
     stbn_download._fetch("https://example.invalid/stbn", dest, lambda _m: None, retries=2)
     assert calls == 2
     assert dest.read_bytes() == payload
-

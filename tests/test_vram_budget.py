@@ -136,6 +136,22 @@ def test_streamed_target_matches_resident_texture(gpu_device) -> None:
     np.testing.assert_array_equal(results[0], results[1])
 
 
+def test_set_image_replaces_pending_masked_target(gpu_device) -> None:
+    pipeline = _three_splats(gpu_device)
+    previous = np.ones((16, 16, 4), np.float32)
+    previous[..., 3] = 0
+    pipeline.targets.select(pipeline.targets.pack(previous), masked=True)
+    current = np.full((16, 16, 3), 0.25, np.float32)
+    pipeline.targets.set_image(current)
+    assert not pipeline.targets.masked
+    with pipeline.commands.recording("replace_target"):
+        pipeline.targets.flush()
+    gpu_device.wait_for_idle()
+    actual = pipeline.targets.active.to_numpy()
+    np.testing.assert_array_equal(actual[..., :3], np.full((16, 16, 3), 64, np.uint8))
+    np.testing.assert_array_equal(actual[..., 3], 255)
+
+
 def test_streamed_structure_fields_match_resident_texture(gpu_device) -> None:
     device = gpu_device
     target = np.random.default_rng(0).uniform(0.0, 1.0, (16, 16, 3)).astype(np.float32)

@@ -30,12 +30,18 @@ EXPECTED_DEFAULTS = {
     "iters": 3000,
     "lr_recipe": "short",
     "stereo_init": True,
+    "export_projected_views": False,
+    "export_projected_views_only": False,
+    "fisheye_layout": "single",
+    "fisheye_auto_mask": True,
     # 0 == follow --iters (app._resolve_position_lr_max_steps). It used to be a
     # hard 3000 that silently disagreed with any other --iters.
     "position_lr_max_steps": 0,
     "downsample": None,
     "width": None,
     "height": None,
+    "pano_layout": "cubemap",
+    "pano_fov": 90.0,
     "preview_every": 0,
     # Loss/PSNR sampling for the viewer's LOSS graph and log lines; each tick re-renders. 0 = off.
     "log_every": 0,

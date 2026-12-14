@@ -108,3 +108,43 @@ def test_one_instance_serves_successive_views(gpu_device) -> None:
     for omega in (0.05, 0.15):
         image = _grating(32, 40, omega=omega, axis="x")
         _assert_field_close(structure_tensor_field(image), builder.compute(image))
+
+
+def test_masked_pyramid_ignores_invalid_pixels(gpu_device) -> None:
+    builder = StructureTensor(gpu_device, 48, 40)
+    rng = np.random.default_rng(42)
+    image = np.empty((40, 48, 4), dtype=np.float32)
+    image[..., :3] = rng.random((40, 48, 3), dtype=np.float32)
+    yy, xx = np.mgrid[:40, :48]
+    valid = ((xx - 24) ** 2 + (yy - 20) ** 2 < 15 ** 2)
+    image[..., 3] = valid
+
+    def compute(rgb_invalid):
+        data = image.copy()
+        data[~valid, :3] = rgb_invalid
+        builder.image.copy_from_numpy(data)
+        with builder._commands.recording("masked_structure_test"):
+            builder.record(builder.image, builder.output, masked=True)
+        builder.runtime.wait_for_idle()
+        return builder.output.to_numpy().copy()
+
+    reference = compute(0.0)
+    changed = compute(1000.0)
+    assert np.isfinite(reference).all() and np.isfinite(changed).all()
+    np.testing.assert_allclose(reference[valid], changed[valid], rtol=1e-5, atol=1e-6)
+
+
+def test_masked_constant_image_has_no_boundary_edges(gpu_device) -> None:
+    builder = StructureTensor(gpu_device, 48, 40)
+    yy, xx = np.mgrid[:40, :48]
+    valid = ((xx - 24) ** 2 + (yy - 20) ** 2 < 15 ** 2)
+    image = np.zeros((40, 48, 4), dtype=np.float32)
+    image[valid, :3] = 0.5
+    image[..., 3] = valid
+    builder.image.copy_from_numpy(image)
+    with builder._commands.recording("masked_flat_test"):
+        builder.record(builder.image, builder.output, masked=True)
+    builder.runtime.wait_for_idle()
+    field = builder.output.to_numpy()
+    assert np.isfinite(field).all()
+    assert np.max(np.abs(field[valid, :3])) < 1e-3

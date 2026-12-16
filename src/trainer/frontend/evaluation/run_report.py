@@ -14,7 +14,7 @@ import numpy as np
 from PIL import Image
 
 from trainer.backend.memory.budget import allocated_bytes
-from trainer.common.metrics import psnr as psnr_image, ssim as ssim_image
+from trainer.common.metrics import detail_kept, gmsd, psnr as psnr_image, ssim as ssim_image
 from trainer.frontend.run_control import Checkpoint, uninterrupted
 
 if TYPE_CHECKING:
@@ -27,7 +27,6 @@ SCHEMA_VERSION = 3
 # Render-timing samples: enough to average out a hitch, negligible on a 3k-iteration run.
 DEFAULT_FPS_FRAMES = 60
 FPS_WARMUP_FRAMES = 5
-
 
 
 def device_info(pipeline: "TrainingPipeline") -> dict:
@@ -197,6 +196,8 @@ def evaluate_test_views(
             "image_name": entry.image_name,
             "psnr_srgb": psnr_image(rendered, target),
             "ssim_srgb": ssim_image(rendered, target),
+            "detail_kept": detail_kept(rendered, target),
+            "gmsd": gmsd(rendered, target),
             "height": int(rendered.shape[0]),
             "width": int(rendered.shape[1]),
             **_overdraw(pipeline, image[..., 3]),
@@ -226,6 +227,8 @@ def evaluate_test_views(
         "psnr_srgb": _mean("psnr_srgb"),
         "ssim_srgb": _mean("ssim_srgb"),
         "lpips": _mean("lpips"),
+        "detail_kept": _mean("detail_kept"),
+        "gmsd": _mean("gmsd"),
         # Spread across views of one run, not a seed-to-seed uncertainty.
         "psnr_srgb_std_views": _std("psnr_srgb"),
         "ssim_srgb_std_views": _std("ssim_srgb"),

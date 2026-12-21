@@ -68,6 +68,12 @@ def test_empty_holdout_raises_only_when_eval_on() -> None:
     _validate(_args(eval_holdout=0), n_cams=5, n_train=5, n_test=0)
 
 
+def test_eval_ppisp_requires_ppisp() -> None:
+    with pytest.raises(ConfigError, match="--eval-ppisp requires --ppisp"):
+        _validate(_args(eval_ppisp=True, ppisp=False))
+    _validate(_args(eval_ppisp=True, ppisp=True))
+
+
 def test_schedule_preview_survives_zero_reset_every() -> None:
     # Regression: the preview-buffering modulo used to divide by reset_every, so
     # reset_every=0 (resets disabled) raised ZeroDivisionError. It is now

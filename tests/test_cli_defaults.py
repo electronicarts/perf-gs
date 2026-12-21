@@ -147,6 +147,7 @@ EXPECTED_DEFAULTS = {
     # one was passed"; ScheduleConfig.from_args normalizes both to ().
     "eval_iters": None,
     "eval_lpips": False,
+    "eval_ppisp": False,
     "write_ground_truths": False,
 }
 

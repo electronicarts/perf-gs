@@ -52,6 +52,32 @@ def eval_test_psnr_srgb(pipeline: "TrainingPipeline", scene,
     return (float(np.mean(frames)) if frames else 0.0), n_g
 
 
+def eval_test_psnr_ppisp(pipeline: "TrainingPipeline", scene,
+                         test_indices: Sequence[int],
+                         targets_srgb: Sequence[np.ndarray], *,
+                         checkpoint: Checkpoint = uninterrupted) -> tuple[float, float, int]:
+    """Mean per-view raw and PPISP-fitted sRGB PSNR on held-out views."""
+    checkpoint()
+    pipeline.runtime.wait_for_idle()
+    n_g = pipeline.primitives.count()
+    raw_frames = []
+    fitted_frames = []
+    for cam_i in test_indices:
+        checkpoint()
+        pipeline.render(scene.images[cam_i].camera)
+        r = np.clip(pipeline.read_output_image()[..., :3], 0.0, 1.0)
+        t = targets_srgb[cam_i][..., :3]
+        raw_frames.append(psnr_image(r, t))
+        fitted = np.clip(pipeline.fit_ppisp(t)[..., :3], 0.0, 1.0)
+        fitted_frames.append(psnr_image(fitted, t))
+    checkpoint()
+    return (
+        float(np.mean(raw_frames)) if raw_frames else 0.0,
+        float(np.mean(fitted_frames)) if fitted_frames else 0.0,
+        n_g,
+    )
+
+
 def run_eval_sweep(
     *,
     pipeline: "TrainingPipeline",
@@ -66,6 +92,7 @@ def run_eval_sweep(
     eval_time_total: float,
     eval_holdout: bool,
     with_lpips: bool = False,
+    eval_ppisp: bool = False,
     progress: Callable[[int, int], None] = lambda _done, _total: None,
     checkpoint: Checkpoint = uninterrupted,
 ) -> float:
@@ -80,6 +107,8 @@ def run_eval_sweep(
     psnr_lin_frames = []
     psnr_srgb_mask_frames = []
     ssim_srgb_frames = []
+    psnr_ppisp_frames = []
+    ssim_ppisp_frames = []
     lpips_frames: list[float] = []
 
     lpips_ready = False
@@ -97,6 +126,10 @@ def run_eval_sweep(
         t_srgb = targets_srgb[cam_i][..., :3]
         psnr_srgb_frames.append(psnr_image(r_srgb, t_srgb))
         ssim_srgb_frames.append(ssim_image(r_srgb, t_srgb))
+        if eval_ppisp:
+            fitted = np.clip(pipeline.fit_ppisp(t_srgb)[..., :3], 0.0, 1.0)
+            psnr_ppisp_frames.append(psnr_image(fitted, t_srgb))
+            ssim_ppisp_frames.append(ssim_image(fitted, t_srgb))
         r_lin = srgb_to_linear(r_srgb)
         t_lin = targets_linear(cam_i)
         psnr_lin_frames.append(psnr_image(r_lin, t_lin))
@@ -120,6 +153,16 @@ def run_eval_sweep(
     eval_dt = time.time() - eval_t0
     eval_time_total += eval_dt
     elapsed_train = time.time() - t_start - eval_time_total
+    ppisp_fields = {}
+    ppisp_text = ""
+    if eval_ppisp:
+        psnr_ppisp = _mean(psnr_ppisp_frames)
+        ssim_ppisp = _mean(ssim_ppisp_frames)
+        ppisp_fields = {
+            "psnr_srgb_ppisp": psnr_ppisp,
+            "ssim_srgb_ppisp": ssim_ppisp,
+        }
+        ppisp_text = f"  ppisp_psnr={psnr_ppisp:5.2f}  ppisp_ssim={ssim_ppisp:.4f}"
     eval_curve_json.write(json.dumps({
         "iter": it,
         "elapsed_s": elapsed_train,
@@ -135,11 +178,13 @@ def run_eval_sweep(
         "lpips": (float(np.mean(lpips_frames)) if lpips_frames else None),
         "n_lpips_views": len(lpips_frames),
         "eval_dt_s": eval_dt,
+        **ppisp_fields,
     }) + "\n")
     lpips_text = (f"  lpips={float(np.mean(lpips_frames)):.4f}"
                   if lpips_frames else "")
     print(f"[eval] iter {it:6d}  "
           f"psnr_srgb={psnr_srgb:5.2f}  ssim={ssim_srgb:.4f} (test, mean-of-frames)"
+          f"{ppisp_text}"
           f"{lpips_text}  "
           f"n_g={eval_n_g:>7d}  train_elapsed={elapsed_train:.1f}s  "
           f"(eval took {eval_dt:.1f}s)")

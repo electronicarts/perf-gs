@@ -40,6 +40,7 @@ from trainer.frontend.cli import parse_args
 from trainer.frontend.densification import DensificationController, DensifyOutcome
 from trainer.frontend.evaluation import run_report as run_report_module
 from trainer.frontend.evaluation.evaluation import (
+    eval_test_psnr_ppisp,
     eval_test_psnr_srgb,
     render_all_cameras,
     run_eval_sweep,
@@ -660,6 +661,7 @@ class TrainingApplication:
     def _write_final_test_psnr(self, result: TrainingResult) -> None:
         # --no-evaluation vetoes this: it renders every held-out camera.
         want_report = bool(getattr(self.args, "run_report", False))
+        want_eval_ppisp = bool(getattr(self.args, "eval_ppisp", False))
         if (self.args.profile_run or not self.args.evaluation
                 or not (self.args.final_test_psnr or want_report)):
             return
@@ -669,6 +671,7 @@ class TrainingApplication:
         # One render pass serves both files: the mean of the per-view metrics is the paper metric.
         per_view: list[dict] = []
         quality: dict = {}
+        psnr_ppisp: float | None = None
         if want_report:
             renders_dir = (self.paths.root / "test_renders"
                            if getattr(self.args, "save_test_renders", False)
@@ -678,12 +681,19 @@ class TrainingApplication:
                 sceneContext.test_indices, self._targets.srgb,
                 render_dir=renders_dir,
                 with_lpips=bool(getattr(self.args, "eval_lpips", False)),
+                eval_ppisp=want_eval_ppisp,
                 progress=lambda done, total: self._publish_finalize(
                     f"held-out view {done}/{total}", 0.05 + 0.5 * done / max(total, 1)),
                 checkpoint=self._training_runtime.viewer.checkpoint,
             )
             psnr = quality.get("psnr_srgb") or 0.0
+            psnr_ppisp = quality.get("psnr_srgb_ppisp")
             count = self._pipeline.primitives.count()
+        elif want_eval_ppisp:
+            psnr, psnr_ppisp, count = eval_test_psnr_ppisp(
+                self._pipeline, sceneContext.colmapScene,
+                sceneContext.test_indices, self._targets.srgb,
+                checkpoint=self._training_runtime.viewer.checkpoint)
         else:
             psnr, count = eval_test_psnr_srgb(
                 self._pipeline, sceneContext.colmapScene,
@@ -696,7 +706,7 @@ class TrainingApplication:
         self._memory_summary["heldout_sort_overflows"] = int(overflows) - self._memory_summary["sort_overflows"]
 
         if self.args.final_test_psnr:
-            (self.paths.root / "test_psnr.json").write_text(json.dumps({
+            payload = {
                 "psnr_srgb": psnr,
                 "n_gaussians": count,
                 "n_test_cams": len(sceneContext.test_indices),
@@ -707,9 +717,13 @@ class TrainingApplication:
                 "iters": result.iterations,
                 "flat_bucket_backward": bool(self.args.flat_bucket_backward),
                 **self._memory_summary,
-            }, indent=2))
+            }
+            if want_eval_ppisp:
+                payload["psnr_srgb_ppisp"] = psnr_ppisp
+            (self.paths.root / "test_psnr.json").write_text(json.dumps(payload, indent=2))
 
-            print(f"[final-test-psnr] TEST PSNR sRGB = {psnr:.3f} dB over "
+            ppisp_text = f"  ppisp={psnr_ppisp:.3f} dB" if psnr_ppisp is not None else ""
+            print(f"[final-test-psnr] TEST PSNR sRGB = {psnr:.3f} dB{ppisp_text} over "
                   f"{len(sceneContext.test_indices)} held-out cams  (n_gaussians={count})")
 
         if want_report:
@@ -743,8 +757,12 @@ class TrainingApplication:
                 report["stage_timing"] = result.stage_timing.summary()
             path = run_report_module.write_run_report(report, self.paths.root)
             fps = render.get("fps")
+            ppisp_text = (f"  ppisp_psnr={psnr_ppisp:.3f} dB  "
+                          f"ppisp_ssim={quality.get('ssim_srgb_ppisp') or 0.0:.4f}"
+                          if psnr_ppisp is not None else "")
             print(f"[run-report] {len(per_view)} held-out views  "
-                  f"psnr={psnr:.3f} dB  ssim={quality.get('ssim_srgb') or 0.0:.4f}  "
+                  f"psnr={psnr:.3f} dB  ssim={quality.get('ssim_srgb') or 0.0:.4f}"
+                  f"{ppisp_text}  "
                   f"active={active_s:.1f}s (wall {result.wall_time_seconds:.1f}s, "
                   f"observation {result.observation_seconds:.1f}s)  "
                   f"n_g={count}"
@@ -1173,6 +1191,7 @@ class TrainingLoop:
                     eval_time_total=self.eval_time_total,
                     eval_holdout=bool(self.args.eval_holdout),
                     with_lpips=bool(getattr(self.args, "eval_lpips", False)),
+                    eval_ppisp=bool(getattr(self.args, "eval_ppisp", False)),
                     progress=lambda done, total: state.set_progress(
                         "Evaluating every camera",
                         (done / total) if total else None,

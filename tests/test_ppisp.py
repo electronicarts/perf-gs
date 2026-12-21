@@ -17,6 +17,7 @@ from trainer.backend.memory.buffers import PPISP_PARAMS
 from trainer.backend.render.pipeline import TrainingPipeline, estimate_pipeline_bytes
 from trainer.common.color import srgb_to_linear
 from trainer.common.metrics import psnr
+from trainer.config.config import LossConfig, StbnConfig
 from trainer.data.colmap import load_colmap
 from trainer.data.ply import load_ply
 from trainer.frontend.app import TrainingApplication
@@ -191,3 +192,148 @@ def test_ppisp_improves_canonical_heldout_and_exports_standard_ply(gpu_device, t
             np.testing.assert_allclose(viewer.read_output_image()[..., :3], canonical, atol=2e-6)
         assert score == pytest.approx(np.mean(manual_scores))
     assert scores[1] >= scores[0] + 4.0, scores
+
+
+def _apply_exposure_wb_response(srgb: np.ndarray, ev: float, wb_r: float, wb_b: float,
+                                response: tuple[float, float, float] = (0.0, 0.0, 0.0)
+                                ) -> np.ndarray:
+    linear = srgb_to_linear(np.clip(srgb, 0.0, 1.0))
+    gain = np.exp2(ev + np.array([wb_r, -wb_r - wb_b, wb_b], dtype=np.float32))
+    out = np.empty_like(linear)
+    for c in range(3):
+        x = linear[..., c] * gain[c]
+        slope = float(np.exp2(response[c]))
+        y = np.where(x < 0.0, x / slope,
+                     np.where(x > 1.0, 1.0 + (x - 1.0) * slope,
+                              x / (x + (1.0 - x) * slope)))
+        out[..., c] = np.where(y <= 0.0031308, 12.92 * y,
+                               1.055 * np.maximum(y, 0.0) ** (1.0 / 2.4) - 0.055)
+    return np.clip(out, 0.0, 1.0).astype(np.float32)
+
+
+@pytest.mark.parametrize(
+    ("force_int32", "loss_cfg", "use_stbn"),
+    [
+        (False, LossConfig(ssim_weight=0.3, l2_weight=6.0), False),
+        (True, LossConfig(ssim_weight=0.3, l2_weight=6.0), False),
+        (False, LossConfig(ssim_weight=0.0, l2_weight=0.0), False),
+        (False, LossConfig(ssim_weight=0.3, l2_weight=0.0), True),
+    ],
+    ids=["native_sad", "cas_sad", "native_l1", "native_stbn"],
+)
+def test_eval_ppisp_fits_shifted_frame_without_mutating_state(
+    gpu_device, force_int32, loss_cfg, use_stbn
+) -> None:
+    width, height = 64, 48
+    session = get_slang_session(gpu_device, {INT32_DEFINE: "1"} if force_int32 else None)
+    stbn_cfg = (StbnConfig(pixel_fraction=0.25, source="white", backward_compacted=False)
+                if use_stbn else StbnConfig())
+    pipeline = TrainingPipeline(gpu_device, width, height, max_splats=1, max_sort_pairs=128,
+                                loss_config=loss_cfg, stbn_config=stbn_cfg,
+                                ppisp_views=(1, 3), slang_session=session)
+    rng = np.random.default_rng(7)
+    rgba = np.empty((height, width, 4), dtype=np.float32)
+    rgba[..., :3] = rng.uniform(0.08, 0.72, (height, width, 3))
+    rgba[..., 3] = 1.0
+    train_params = np.array([
+        [0.25, 0.10, -0.05, 0.03, -0.02, 0.01],
+        [-0.15, -0.06, 0.04, -0.02, 0.01, 0.03],
+        [0.05, 0.02, -0.005, 0.005, -0.005, 0.02],
+    ], dtype=np.float32)
+    train_moments = rng.uniform(0.0, 0.01, (2 * PPISP_PARAMS * 2,)).astype(np.float32)
+    pipeline.buffers.raster.output_image.copy_from_numpy(rgba)
+    pipeline.buffers.ppisp.params.copy_from_numpy(train_params.ravel())
+    pipeline.buffers.ppisp.moments.copy_from_numpy(train_moments)
+    pipeline.ppisp._visits = [11, 7]
+    active_before = pipeline.targets.active
+    pending_before = pipeline.targets._pending
+
+    bright = _apply_exposure_wb_response(rgba[..., :3], 1.35, 0.28, -0.22, (0.08, -0.04, 0.06))
+    dark = _apply_exposure_wb_response(rgba[..., :3], -1.25, -0.25, 0.20, (-0.06, 0.05, -0.05))
+    raw_bright_psnr = psnr(rgba[..., :3], bright)
+    raw_dark_psnr = psnr(rgba[..., :3], dark)
+    assert raw_bright_psnr < 16.0 and raw_dark_psnr < 18.0
+
+    fit_bright_1 = np.clip(pipeline.fit_ppisp(bright)[..., :3], 0.0, 1.0)
+    fit_bright_1_psnr = psnr(fit_bright_1, bright)
+    eval_params = pipeline.ppisp._eval_params.to_numpy().reshape(2, PPISP_PARAMS)
+    np.testing.assert_array_equal(eval_params[1], 0.0)
+    fit_dark = np.clip(pipeline.fit_ppisp(dark)[..., :3], 0.0, 1.0)
+    fit_dark_psnr = psnr(fit_dark, dark)
+    fit_bright_2 = np.clip(pipeline.fit_ppisp(bright)[..., :3], 0.0, 1.0)
+
+    assert fit_bright_1_psnr > raw_bright_psnr + 15.0
+    assert fit_dark_psnr > raw_dark_psnr + 15.0
+    np.testing.assert_allclose(fit_bright_2, fit_bright_1, atol=1e-5)
+    np.testing.assert_array_equal(pipeline.buffers.raster.output_image.to_numpy(), rgba)
+    np.testing.assert_array_equal(pipeline.buffers.ppisp.params.to_numpy(), train_params.ravel())
+    np.testing.assert_array_equal(pipeline.buffers.ppisp.moments.to_numpy(), train_moments)
+    np.testing.assert_array_equal(pipeline.buffers.ppisp.gradients.to_numpy(), 0)
+    assert pipeline.ppisp._visits == [11, 7]
+    assert pipeline.targets.active is active_before
+    assert pipeline.targets._pending is pending_before
+
+
+def test_eval_ppisp_reports_adjusted_metrics_across_eval_outputs(
+    gpu_device, tmp_path, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("trainer.frontend.app.create_training_device", lambda _args: gpu_device)
+    monkeypatch.setattr("trainer.frontend.app.available_bytes", lambda *_: None)
+    root = tmp_path / "exposure_eval_scene"
+    _write_exposure_scene(gpu_device, root)
+    images_dir = root / "images"
+    # Apply distinct exposure/WB shifts to held-out views 0 and 4.
+    heldout_shifts = {0: (1.15, 0.22, -0.18), 4: (-0.95, -0.20, 0.16)}
+    for idx, (ev, wb_r, wb_b) in heldout_shifts.items():
+        path = images_dir / f"{idx:02}.png"
+        base = np.asarray(Image.open(path), dtype=np.float32) / 255.0
+        shifted = _apply_exposure_wb_response(base, ev, wb_r, wb_b)
+        Image.fromarray(np.rint(shifted * 255.0).astype(np.uint8)).save(path)
+
+    args = parse_args([
+        "--scene", str(root), "--no-viewer", "--downsample", "1", "--no-stereo-init",
+        "--no-auto-lens", "--no-mip-splatting", "--densify-mode", "none",
+        "--sh-degree", "0", "--init-opacity", "0.55", "--iters", "400",
+        "--max-splats", "32", "--max-sort-pairs", "1024", "--adam-moments", "fp32",
+        "--eval-holdout-stride", "4", "--ppisp", "--eval-ppisp",
+        "--eval-every", "400", "--final-test-psnr", "--run-report",
+        "--compute-final-metrics", "--run-name", "eval_ppisp_all",
+    ])
+    app = TrainingApplication(args)
+    app.prepare_training_context()
+    app.run_training_and_post(hold_viewer=False)
+
+    test_psnr = json.loads((app.paths.root / "test_psnr.json").read_text())
+    report = json.loads((app.paths.root / "run_report.json").read_text())
+    sweep = json.loads((app.paths.root / "eval_curve.jsonl").read_text())
+    final_psnr = json.loads((app.paths.root / "final_psnr.json").read_text())
+
+    raw = report["quality"]["psnr_srgb"]
+    fitted = report["quality"]["psnr_srgb_ppisp"]
+    assert test_psnr["psnr_srgb"] == raw == sweep["psnr_srgb"] == final_psnr["psnr_srgb"]
+    assert test_psnr["psnr_srgb_ppisp"] == fitted
+    assert sweep["psnr_srgb_ppisp"] == pytest.approx(fitted, abs=1e-4)
+    assert final_psnr["psnr_srgb_ppisp"] == pytest.approx(fitted, abs=1e-4)
+    assert fitted >= raw + 5.0, (raw, fitted)
+    assert report["quality"]["ssim_srgb_ppisp"] > report["quality"]["ssim_srgb"]
+    for cam in final_psnr["per_cam"]:
+        assert ("psnr_srgb_ppisp" in cam) == cam["in_test_split"]
+    params = app.pipeline.buffers.ppisp.params.to_numpy().reshape(-1, PPISP_PARAMS)
+    np.testing.assert_allclose((params[:-1] - params[-1]).mean(axis=0), 0.0, atol=2e-6)
+
+    # Also cover the --final-test-psnr path without --run-report.
+    args_only_psnr = parse_args([
+        "--scene", str(root), "--no-viewer", "--downsample", "1", "--no-stereo-init",
+        "--no-auto-lens", "--no-mip-splatting", "--densify-mode", "none",
+        "--sh-degree", "0", "--init-opacity", "0.55", "--iters", "400",
+        "--max-splats", "32", "--max-sort-pairs", "1024", "--adam-moments", "fp32",
+        "--eval-holdout-stride", "4", "--ppisp", "--eval-ppisp",
+        "--final-test-psnr", "--run-name", "eval_ppisp_only_psnr",
+    ])
+    app2 = TrainingApplication(args_only_psnr)
+    app2.prepare_training_context()
+    app2.run_training_and_post(hold_viewer=False)
+    only_psnr = json.loads((app2.paths.root / "test_psnr.json").read_text())
+    assert only_psnr["psnr_srgb_ppisp"] >= only_psnr["psnr_srgb"] + 5.0
+    assert not (app2.paths.root / "run_report.json").exists()

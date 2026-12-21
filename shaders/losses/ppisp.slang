@@ -141,7 +141,8 @@ void ppispAdamStep(
     uniform uint num_views,
     uniform float inv_pixels,
     uniform float lr_scale,
-    uniform uint visit)
+    uniform uint visit,
+    uniform uint anchor_mean)
 {
     uint c = dtid.x;
     float grad = 0.0;
@@ -175,5 +176,6 @@ void ppispAdamStep(
     float previous = params[index];
     float updated = previous + (next - p);
     params[index] = updated;
-    params[mean] += (updated - previous) / float(num_views);
+    if (anchor_mean != 0u)
+        params[mean] += (updated - previous) / float(num_views);
 }

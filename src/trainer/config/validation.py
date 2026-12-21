@@ -86,6 +86,9 @@ def validate_training_config(args: argparse.Namespace, *, n_cams: int, n_train: 
         if args.stbn_source == "file" and not args.stbn_file:
             raise ConfigError("--stbn-source file requires --stbn-file <path.npy>.")
 
+    if getattr(args, "eval_ppisp", False) and not getattr(args, "ppisp", False):
+        raise ConfigError("--eval-ppisp requires --ppisp.")
+
     stride = max(args.eval_holdout_stride, 1)
     if n_train < 1:
         raise ConfigError(

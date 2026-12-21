@@ -38,7 +38,7 @@ class _TrainerParser(argparse.ArgumentParser):
             # A requested report or checkpoint enables only the requested measurements.
             requested = result.run_report or result.final_test_psnr or result.compute_final_metrics
             result.evaluation = bool(requested or result.eval_iters or (result.eval_every or 0) > 0
-                                     or result.eval_lpips)
+                                     or result.eval_lpips or result.eval_ppisp)
             if result.eval_every is None and (requested or result.eval_iters):
                 result.eval_every = 0
         if result.scene is None and not result.hub:
@@ -458,6 +458,11 @@ def build_parser() -> argparse.ArgumentParser:
                          "CPU so it cannot contend with the GPU workload being "
                          "timed, ~50 ms/view, and it lands inside the "
                          "already-excluded observation window.")
+    parser.add_argument("--eval-ppisp", action="store_true", default=False,
+                    help="When --ppisp and evaluation are enabled, fit per-frame "
+                         "PPISP parameters on each held-out view with splats and "
+                         "lens frozen, and report PPISP-adjusted PSNR/SSIM "
+                         "alongside the raw neutral metrics.")
     parser.add_argument("--write-ground-truths",
                     action=argparse.BooleanOptionalAction, default=False,
                     help="write a reference PNG for each camera at startup (default: off).")

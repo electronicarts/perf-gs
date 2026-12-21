@@ -71,6 +71,8 @@ def run_post_training(
     n_mask_used = 0
 
     if metrics:
+        eval_ppisp = bool(getattr(args, "eval_ppisp", False))
+        test_set = set(test_indices)
         print("computing final per-camera metrics...")
         progress("rendering every camera", 0.25)
         render_all_cameras(pipeline, scene, completed_iters, cams_dir,
@@ -102,9 +104,9 @@ def run_post_training(
 
             total_mse_lin += mse_lin
             total_mse_srgb += mse_srgb
-            per_cam.append({
+            cam_record = {
                 "cam_idx": cam_i, "image_name": entry.image_name,
-                "in_test_split": cam_i in set(test_indices),
+                "in_test_split": cam_i in test_set,
                 "mse_linear": mse_lin,
                 "psnr_linear": _psnr_image(r_lin, t_lin),
                 "mse_srgb": mse_srgb,
@@ -113,10 +115,14 @@ def run_post_training(
                 "mse_srgb_masked": mse_srgb_mask,
                 "psnr_srgb_masked": (_psnr_image(r_srgb[mask], t_srgb[mask])
                                     if mask.sum() > 0 else 0.0),
-            })
+            }
+            if eval_ppisp and cam_i in test_set:
+                fitted = np.clip(pipeline.fit_ppisp(t_srgb)[..., :3], 0.0, 1.0)
+                cam_record["psnr_srgb_ppisp"] = _psnr_image(fitted, t_srgb)
+                cam_record["ssim_srgb_ppisp"] = _ssim_image(fitted, t_srgb)
+            per_cam.append(cam_record)
 
             checkpoint()
-        test_set = set(test_indices)
         test_cams = [c for c in per_cam if c["cam_idx"] in test_set]
         train_cams = [c for c in per_cam if c["cam_idx"] not in test_set]
 
@@ -153,6 +159,9 @@ def run_post_training(
             "train_it_per_s": completed_iters / max(train_wall_s, 1e-9),
             "final_n_gaussians": pipeline.primitives.count(),
         }
+        if eval_ppisp:
+            summary["psnr_srgb_ppisp"] = mean_metric(test_cams, "psnr_srgb_ppisp")
+            summary["ssim_srgb_ppisp"] = mean_metric(test_cams, "ssim_srgb_ppisp")
         (run_dir / "final_psnr.json").write_text(json.dumps(summary, indent=2))
 
         if args.eval_holdout:
@@ -161,6 +170,9 @@ def run_post_training(
                 f"(compare to SAD-GS/3DGS table)")
             print(f"TEST SSIM sRGB (paper):  {summary['ssim_srgb']:6.4f}     "
                 f"<- mean of per-image SSIM, {summary['n_test_cams']} held-out views")
+            if eval_ppisp:
+                print(f"TEST PSNR/SSIM (PPISP):  {summary['psnr_srgb_ppisp']:6.2f} dB / "
+                    f"{summary['ssim_srgb_ppisp']:.4f}  (per-frame fitted, frozen splats)")
             print(f"train PSNR/SSIM sRGB:    {summary['train_psnr_srgb']:6.2f} dB / "
                 f"{summary['train_ssim_srgb']:.4f}  (mean per-image, {summary['n_train_cams']} train views)")
         else:
@@ -168,6 +180,9 @@ def run_post_training(
                 f"<- mean of per-image dB over all {n_cams} views (no holdout)")
             print(f"SSIM sRGB (paper):       {summary['ssim_srgb']:6.4f}     "
                 f"<- mean of per-image SSIM over all {n_cams} views")
+            if eval_ppisp:
+                print(f"PSNR/SSIM (PPISP):       {summary['psnr_srgb_ppisp']:6.2f} dB / "
+                    f"{summary['ssim_srgb_ppisp']:.4f}  (per-frame fitted, frozen splats)")
         print(f"PSNR sRGB masked:        {summary['psnr_srgb_masked']:6.2f} dB  <- honest silhouette (test split)")
         print(f"PSNR linear:             {summary['psnr_linear']:6.2f} dB  (test split, mean per-image)")
         print(f"  [legacy dB-of-mean-MSE, all cams: {summary['all_psnr_srgb_db_of_mean_mse']:.2f} dB - NOT the paper metric]")

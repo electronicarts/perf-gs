@@ -17,7 +17,8 @@ def test_default_run_keeps_holdout_without_scoring_or_dumping_images(preset, tmp
     args = parse_args(["--preset", preset])
     assert (args.eval_holdout, args.eval_holdout_stride) == (1, 8)
     assert not (args.evaluation or args.write_ground_truths or args.compute_final_metrics
-                or args.final_test_psnr or args.run_report or args.eval_lpips)
+                or args.final_test_psnr or args.run_report or args.eval_lpips
+                or args.eval_ppisp)
     setup = TrainingSetup.from_args(args)
     assert setup.get("evaluation") is False
     schedule = TrainingSchedule(RunConfig.from_args(args, 1.0).schedule)
@@ -59,3 +60,10 @@ def test_metric_flag_enables_only_requested_pass_and_explicit_veto_wins(flag):
     assert args.evaluation and args.eval_every == 0 and args.preview_every == 0
     assert not parse_args([flag, "--no-evaluation"]).evaluation
     assert not parse_args(["--no-evaluation", flag]).evaluation
+
+
+def test_eval_ppisp_enables_evaluation_and_respects_veto():
+    args = parse_args(["--ppisp", "--eval-ppisp"])
+    assert args.evaluation and RunConfig.from_args(args, 1.0).schedule.eval_every == args.iters
+    assert not parse_args(["--ppisp", "--eval-ppisp", "--no-evaluation"]).evaluation
+    assert not parse_args(["--no-evaluation", "--ppisp", "--eval-ppisp"]).evaluation

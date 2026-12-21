@@ -166,6 +166,7 @@ def evaluate_test_views(
     *,
     render_dir: Path | None,
     with_lpips: bool = False,
+    eval_ppisp: bool = False,
     progress: Callable[[int, int], None] = lambda _d, _t: None,
     checkpoint: Checkpoint = uninterrupted,
 ) -> tuple[list[dict], dict]:
@@ -201,6 +202,10 @@ def evaluate_test_views(
             "width": int(rendered.shape[1]),
             **_overdraw(pipeline, image[..., 3]),
         }
+        if eval_ppisp:
+            fitted = np.clip(pipeline.fit_ppisp(target)[..., :3], 0.0, 1.0)
+            record["psnr_srgb_ppisp"] = psnr_image(fitted, target)
+            record["ssim_srgb_ppisp"] = ssim_image(fitted, target)
         # Same float render as PSNR/SSIM, so all three metrics describe one image.
         record["lpips"] = (perceptual.lpips(rendered, target)
                                 if lpips_ready else None)
@@ -237,6 +242,11 @@ def evaluate_test_views(
                              if r.get("lpips") is not None),
         "renders_dir": (str(render_dir) if render_dir is not None else None),
     }
+    if eval_ppisp:
+        summary["psnr_srgb_ppisp"] = _mean("psnr_srgb_ppisp")
+        summary["ssim_srgb_ppisp"] = _mean("ssim_srgb_ppisp")
+        summary["psnr_srgb_ppisp_std_views"] = _std("psnr_srgb_ppisp")
+        summary["ssim_srgb_ppisp_std_views"] = _std("ssim_srgb_ppisp")
     if with_lpips:
         from trainer.common import perceptual
         summary["lpips_backend"] = perceptual.availability()

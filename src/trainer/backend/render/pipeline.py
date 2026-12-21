@@ -29,7 +29,7 @@ from trainer.backend.optimize.regularization import Regularizer
 from trainer.backend.render.backward import RasterBackward
 from trainer.backend.render.losses import ImageLoss
 from trainer.backend.render.mip_filter import MipFilter
-from trainer.backend.render.ppisp import Ppisp
+from trainer.backend.render.ppisp import EVAL_FIT_ITERS, Ppisp
 from trainer.backend.render.rasterizer import Rasterizer
 from trainer.backend.render.stbn_mask import StbnMask
 from trainer.backend.render.targets import TargetImages
@@ -45,6 +45,9 @@ from trainer.config.config import (
 )
 from trainer.config.config_types import DensificationMode
 from trainer.data.dataset import Camera
+
+
+_EVAL_FIT_BATCH = 10
 
 
 def _module_for_reflection(device: spy.Device,
@@ -390,6 +393,46 @@ class TrainingPipeline:
     def read_output_image(self) -> np.ndarray:
         with self.gpu_lock:
             return self.buffers.raster.output_image.to_numpy()
+
+    def fit_ppisp(self, target_srgb: np.ndarray, *,
+                  iters: int = EVAL_FIT_ITERS) -> np.ndarray:
+        """Fit per-frame PPISP parameters to ``target_srgb`` for the last rendered frame.
+
+        Keeps splats and training PPISP state untouched by optimizing a zero-mean-free
+        one-view scratch buffer over the already-rendered ``output_image``.
+        """
+        if self.ppisp is None:
+            raise RuntimeError("fit_ppisp requires a pipeline with PPISP enabled")
+        if iters < 1:
+            raise ValueError(f"iters must be >= 1, got {iters}")
+        ppisp = self.ppisp
+        output = self.buffers.raster.output_image
+        gradient = self.buffers.loss.image_gradient
+        target_tex = self.buffers.loss.target_image
+        packed = self.targets.pack(target_srgb[..., :3])
+        stbn_kwargs = self._stbn_kwargs(None)
+
+        self.runtime.wait_for_idle()
+        with self.gpu_lock:
+            target_tex.copy_from_numpy(packed)
+            ppisp.reset_eval()
+        # Split submissions to avoid long single command buffers at high resolution.
+        for start in range(0, iters, _EVAL_FIT_BATCH):
+            stop = min(start + _EVAL_FIT_BATCH, iters)
+            with self.commands.recording("eval_ppisp"):
+                for step in range(start, stop):
+                    rendered = ppisp.record_eval_forward(output)
+                    self.loss.record(rendered=rendered, target=target_tex,
+                                     stbn_kwargs=stbn_kwargs)
+                    ppisp.record_eval_backward(output, gradient)
+                    # Hold full LR for the first half, then decay linearly to settle L1 updates.
+                    lr_scale = min(1.0, 2.0 * (1.0 - step / iters))
+                    ppisp.record_eval_step(step + 1, lr_scale)
+                if stop == iters:
+                    ppisp.record_eval_forward(output)
+        self.runtime.wait_for_idle()
+        with self.gpu_lock:
+            return self.buffers.ppisp.image.to_numpy()
 
     def read_bin_debug(self) -> tuple[np.ndarray, np.ndarray, int, int]:
         b, r = self.buffers, self.buffers.raster

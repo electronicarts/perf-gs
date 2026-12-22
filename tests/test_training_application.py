@@ -310,7 +310,8 @@ def test_per_camera_renders_do_not_depend_on_the_ground_truth_dump(tmp_path) -> 
 def test_ground_truths_land_one_per_camera_and_are_not_rewritten(tmp_path) -> None:
     targets = object.__new__(TargetDataset)
     targets._use_alpha = False
-    targets._srgb = [np.full((3, 5, 3), i / 4.0, dtype=np.float32) for i in range(4)]
+    targets._images = [np.full((3, 5, 3), i / 4.0, dtype=np.float32) for i in range(4)]
+    targets._channels = [3] * 4
     cams_dir = tmp_path / "cams"
     cams_dir.mkdir()
 

@@ -15,23 +15,19 @@ static const uint PIXELS_PER_THREAD = 2u;
 static const uint TILE_ROWS_PER_PASS = TILE_HEIGHT / PIXELS_PER_THREAD;
 static const uint TILES_PER_GROUP = 2u;
 
-[shader("compute")]
-[numthreads(TILE_WIDTH, TILE_ROWS_PER_PASS * TILES_PER_GROUP, 1)]
-void forwardRasterize(
-    uint3 gid: SV_GroupID,
-    uint3 gtid: SV_GroupThreadID,
-    // Compact blend record packed by bin_count, gathered identically by the backward.
+void runForward<let WriteCheckpoints : bool>(
+    uint3 gid,
+    uint3 gtid,
     StructuredBuffer<BlendData> blend_data,
     StructuredBuffer<uint> tile_start,
     StructuredBuffer<uint> tile_end,
-    StructuredBuffer<uint> sorted_gaussian_ids,   // the value array after sort
+    StructuredBuffer<uint> sorted_gaussian_ids,
     StructuredBuffer<CameraData> camera,
-    // Ragged (CSR) (T, C_in_front) checkpoints, one per RASTER_BUCKET_SIZE splats, for the per-splat backward.
     StructuredBuffer<uint> bucket_offsets,
     RWStructuredBuffer<uint2> raster_checkpoints,
     RWTexture2D<float4> output_image,
     RWTexture2D<uint> gaussian_count_per_pixel,
-    uniform float extinction_hardness)
+    float extinction_hardness)
 {
     uint2 frame_dim_px = uint2(camera[0].image_size);
     uint2 tile_dim = uint2(TILE_WIDTH, TILE_HEIGHT);
@@ -43,7 +39,7 @@ void forwardRasterize(
     uint t_start = tile_start[tile_idx];
     uint t_end   = tile_end[tile_idx];
     uint tile_count = (t_end > t_start) ? (t_end - t_start) : 0;
-    uint tile_bucket_base = bucket_offsets[tile_idx];
+    uint tile_bucket_base = WriteCheckpoints ? bucket_offsets[tile_idx] : 0u;
 
     uint2 pixel[PIXELS_PER_THREAD];
     float2 pixel_center[PIXELS_PER_THREAD];
@@ -65,7 +61,7 @@ void forwardRasterize(
     float3 C[PIXELS_PER_THREAD];
     float T[PIXELS_PER_THREAD];
     uint processed[PIXELS_PER_THREAD];
-    blendForward<GaussianSource, PIXELS_PER_THREAD>(
+    blendForward<GaussianSource, PIXELS_PER_THREAD, WriteCheckpoints>(
         src, t_start, tile_count, pixel_center, valid_pixel,
         pixel_in_tile, tile_bucket_base, sorted_gaussian_ids,
         raster_checkpoints, extinction_hardness, C, T, processed);
@@ -79,4 +75,50 @@ void forwardRasterize(
         output_image[pixel[j]] = float4(C[j] * camera[0].lensGain(pixel[j]), 1.0 - T[j]);
         gaussian_count_per_pixel[pixel[j]] = processed[j];
     }
+}
+
+[shader("compute")]
+[numthreads(TILE_WIDTH, TILE_ROWS_PER_PASS * TILES_PER_GROUP, 1)]
+void forwardRasterize(
+    uint3 gid: SV_GroupID,
+    uint3 gtid: SV_GroupThreadID,
+    // Compact blend record packed by bin_count, gathered identically by the backward.
+    StructuredBuffer<BlendData> blend_data,
+    StructuredBuffer<uint> tile_start,
+    StructuredBuffer<uint> tile_end,
+    StructuredBuffer<uint> sorted_gaussian_ids,   // the value array after sort
+    StructuredBuffer<CameraData> camera,
+    // Ragged (CSR) (T, C_in_front) checkpoints, one per RASTER_BUCKET_SIZE splats, for the per-splat backward.
+    StructuredBuffer<uint> bucket_offsets,
+    RWStructuredBuffer<uint2> raster_checkpoints,
+    RWTexture2D<float4> output_image,
+    RWTexture2D<uint> gaussian_count_per_pixel,
+    uniform float extinction_hardness)
+{
+    runForward<true>(
+        gid, gtid, blend_data, tile_start, tile_end, sorted_gaussian_ids,
+        camera, bucket_offsets, raster_checkpoints, output_image,
+        gaussian_count_per_pixel, extinction_hardness);
+}
+
+[shader("compute")]
+[numthreads(TILE_WIDTH, TILE_ROWS_PER_PASS * TILES_PER_GROUP, 1)]
+void forwardRasterizeNoCheckpoints(
+    uint3 gid: SV_GroupID,
+    uint3 gtid: SV_GroupThreadID,
+    StructuredBuffer<BlendData> blend_data,
+    StructuredBuffer<uint> tile_start,
+    StructuredBuffer<uint> tile_end,
+    StructuredBuffer<uint> sorted_gaussian_ids,
+    StructuredBuffer<CameraData> camera,
+    StructuredBuffer<uint> bucket_offsets,
+    RWStructuredBuffer<uint2> raster_checkpoints,
+    RWTexture2D<float4> output_image,
+    RWTexture2D<uint> gaussian_count_per_pixel,
+    uniform float extinction_hardness)
+{
+    runForward<false>(
+        gid, gtid, blend_data, tile_start, tile_end, sorted_gaussian_ids,
+        camera, bucket_offsets, raster_checkpoints, output_image,
+        gaussian_count_per_pixel, extinction_hardness);
 }

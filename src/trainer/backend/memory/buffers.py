@@ -622,7 +622,6 @@ def allocate_viewer(
     allocator = _allocator if _allocator is not None else _Alloc(device, width, height)
     num_tiles_x, num_tiles_y = _tile_grid(width, height)
     num_tiles = num_tiles_x * num_tiles_y
-    max_buckets = max_raster_buckets(max_sort_pairs, num_tiles)
 
     primitive_values = allocator.typed_buffer("primitive.values", types.gaussian, max_splats)
     active_count = allocator.uint_buffer("primitive.active_count", 1)
@@ -640,8 +639,8 @@ def allocate_viewer(
     bucket_count = allocator.uint_buffer("bucket_count", num_tiles)
     bucket_offsets = allocator.uint_buffer("bucket_offsets", num_tiles)
     bucket_offset_total = allocator.uint_buffer("bucket_offset_total", 1)
-    raster_checkpoints = allocator.typed_buffer(
-        "raster_checkpoints", "uint2", max_buckets * TILE_AREA)
+    # The viewer never runs backward, so bind a one-element stub and skip checkpoint writes.
+    raster_checkpoints = allocator.typed_buffer("raster_checkpoints", "uint2", 1)
     output_image = allocator.tex(spy.Format.rgba32_float, "output_image")
     gaussian_count_per_pixel = allocator.tex(spy.Format.r32_uint, "gaussian_count_per_pixel")
     scan = _allocate_scan(allocator, max_splats, with_work=False)

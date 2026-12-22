@@ -536,13 +536,8 @@ def _resize_image(array: np.ndarray, width: int, height: int) -> np.ndarray:
     )
 
 
-def load_colmap_image(entry: ColmapImageEntry, image_dir: Path, width: int, height: int,
-               load_alpha: bool = False) -> np.ndarray:
-    """Read a PNG/JPG as float32 sRGB in [0, 1] at (width, height).
-
-    (H, W, 4) when ``load_alpha`` and the image has alpha, else (H, W, 3). EXIF
-    orientation is ignored: rotating would disagree with the COLMAP intrinsics.
-    """
+def _decode_colmap_image(entry: ColmapImageEntry, image_dir: Path, width: int, height: int,
+                         load_alpha: bool = False):
     import cv2
     path = image_dir / entry.image_name
     # IMREAD_COLOR collapses grayscale/alpha sources to 3-channel 8-bit BGR.
@@ -572,15 +567,53 @@ def load_colmap_image(entry: ColmapImageEntry, image_dir: Path, width: int, heig
     maps = getattr(entry, "undistort_maps", None)
     remap_w, remap_h = (maps[0].shape[1], maps[0].shape[0]) if maps is not None else (width, height)
     array = _resize_image(array, remap_w, remap_h)
+    return array, array.shape[2], maps
+
+
+def _to_float32_srgb(array: np.ndarray) -> np.ndarray:
+    import cv2
     # cv2.multiply frees the GIL numpy's cast holds; a bare scalar would only scale channel 0.
     if array.dtype.kind in "ui":
         scale = 1.0 / float(np.iinfo(array.dtype).max)
-        array = cv2.multiply(array, (scale,) * 4, dtype=cv2.CV_32F)
-    else:
-        array = array.astype(np.float32)
-    if maps is not None:
-        array = cv2.remap(
-            array, maps[0], maps[1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE,
-        )
-        array = _resize_image(array, width, height)
-    return np.ascontiguousarray(array)
+        return cv2.multiply(array, (scale,) * 4, dtype=cv2.CV_32F)
+    return array.astype(np.float32)
+
+
+def _undistort_image(array: np.ndarray, maps, width: int, height: int) -> np.ndarray:
+    if maps is None:
+        return array
+    import cv2
+    remapped = cv2.remap(
+        array, maps[0], maps[1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE,
+    )
+    return _resize_image(remapped, width, height)
+
+
+def load_colmap_image(entry: ColmapImageEntry, image_dir: Path, width: int, height: int,
+               load_alpha: bool = False) -> np.ndarray:
+    """Read a PNG/JPG as float32 sRGB in [0, 1] at (width, height).
+
+    (H, W, 4) when ``load_alpha`` and the image has alpha, else (H, W, 3). EXIF
+    orientation is ignored: rotating would disagree with the COLMAP intrinsics.
+    """
+    array, _, maps = _decode_colmap_image(entry, image_dir, width, height, load_alpha)
+    array = _to_float32_srgb(array)
+    return np.ascontiguousarray(_undistort_image(array, maps, width, height))
+
+
+def load_colmap_target(entry: ColmapImageEntry, image_dir: Path, width: int, height: int,
+                       load_alpha: bool = False) -> tuple[np.ndarray, int]:
+    """Read a training target and its exposed channel count (3 or 4).
+
+    8-bit sources stay packed as uint8 RGBA (alpha 255 when absent) so the host copy
+    matches the GPU upload format without duplicating memory; other dtypes return float32.
+    """
+    import cv2
+    array, channels, maps = _decode_colmap_image(entry, image_dir, width, height, load_alpha)
+    if array.dtype == np.uint8:
+        array = _undistort_image(array, maps, width, height)
+        if channels == 3:
+            array = cv2.cvtColor(array, cv2.COLOR_RGB2RGBA)
+        return np.ascontiguousarray(array), channels
+    array = _to_float32_srgb(array)
+    return np.ascontiguousarray(_undistort_image(array, maps, width, height)), channels

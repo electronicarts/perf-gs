@@ -183,7 +183,8 @@ class TrainingPipeline:
             self.device, commands, kernels, primitive=b.primitive, raster=b.raster,
             sh=b.sh, scan=self.scan, sort=self.sort, config=self.raster_config,
             width=self.width, height=self.height, num_tiles_x=b.num_tiles_x,
-            num_tiles_y=b.num_tiles_y, capacity=capacity)
+            num_tiles_y=b.num_tiles_y, capacity=capacity,
+            write_checkpoints=not self.viewer_only)
         self.targets = self.loss = self.backward = self.regularizer = None
         self.optimizer = self.densify_stats = self.mip_filter = self.opacity_reset = None
         self.simple_densifier = self.structure_densifier = self.morton = None

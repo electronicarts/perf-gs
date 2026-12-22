@@ -347,12 +347,14 @@ class TrainingApplication:
                     f"{measured[0] / GIB:.2f} GiB budget")
         if self.args.run_report:
             ram = spy.platform.memory_stats()
+            owned_ids = self._targets.owned_buffer_ids()
             summary["host_ram"] = {
                 "working_set_bytes": ram.rss or None,
                 "peak_working_set_bytes": ram.peak_rss or None,
                 **self._targets.host_image_bytes(),
                 "packed_training_images_bytes": sum(
-                    image.nbytes for image in self.target_textures.values() if isinstance(image, np.ndarray)),
+                    image.nbytes for image in self.target_textures.values()
+                    if isinstance(image, np.ndarray) and id(image) not in owned_ids),
             }
             # Per-view textures live outside pipeline.buffers. Streamed views share scratch space.
             summary["gpu_view_cache"] = {
@@ -470,7 +472,6 @@ class TrainingApplication:
         Packing runs on a thread pool but uploads stay on this thread: the device queue is
         shared with the viewer under ``gpu_lock`` and is not thread-safe."""
         pipeline = self._pipeline
-        targets = self._targets.srgb
         indices = self._sceneContext.train_indices
         # Streamed fields are derived per step on the GPU, never stored.
         resident_fields = (self._densify_mode == DensificationMode.STRUCTURE_AWARE
@@ -482,7 +483,7 @@ class TrainingApplication:
               f"{'/structure fields' if resident_fields else ''} on {where}: "
               f"{planned_bytes / 1024**3:.2f} GiB")
         packed_targets = map_ordered(
-            pipeline.targets.pack, [targets[i] for i in indices])
+            pipeline.targets.pack, [self._targets.raw(i) for i in indices])
         if self._stream_targets:
             self.target_textures = dict(zip(indices, packed_targets))
         else:

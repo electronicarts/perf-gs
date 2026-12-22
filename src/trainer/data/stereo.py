@@ -8,7 +8,7 @@ from functools import cache
 import cv2
 import numpy as np
 
-from trainer.data.colmap import ColmapDataset, _srgb_colors_to_sh0, load_colmap_image
+from trainer.data.colmap import ColmapDataset, _srgb_colors_to_sh0, load_colmap_target
 from trainer.data.parallel import map_ordered
 
 DEFAULT_SEED_LIMIT = 256_000
@@ -52,7 +52,10 @@ def seed_from_stereo(dataset: ColmapDataset, train_indices: Sequence[int], limit
 
     @cache
     def image(index):
-        return np.rint(load_colmap_image(entries[index], dataset.image_dir, *size) * 255).astype(np.uint8)
+        arr, _ = load_colmap_target(entries[index], dataset.image_dir, *size)
+        if arr.dtype == np.uint8:
+            return np.ascontiguousarray(arr[..., :3])
+        return np.rint(arr[..., :3] * 255).astype(np.uint8)
 
     def rectify(index, rotation, projection, axis):
         maps = cv2.initUndistortRectifyMap(intrinsics[index], None, rotation, projection, size, cv2.CV_32FC1)

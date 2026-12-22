@@ -14,7 +14,7 @@ static const float BLEND_ALPHA_MIN = 1.0 / 255.0;
 
 // Shared front-to-back tile blend (compositing, checkpoints, early-out) for any IPrimitiveSource, over
 // N pixels of one tile that share each primitive load.
-void blendForward<S : IPrimitiveSource, let N : int>(
+void blendForward<S : IPrimitiveSource, let N : int, let WriteCheckpoints : bool>(
     S src,
     uint t_start,
     uint primitive_count,
@@ -55,7 +55,7 @@ void blendForward<S : IPrimitiveSource, let N : int>(
         {
             if (!active[j])
                 continue;
-            if (bucket_start)
+            if (WriteCheckpoints && bucket_start)
                 raster_checkpoints[checkpointIndex(bucket, pixel_in_tile[j])] =
                     packCheckpoint(transmittance[j], color[j]);
 

@@ -41,7 +41,12 @@ class Rasterizer(ComputePass):
         "prepare_pair_args": ("densify/copy_active.slang", "prepareActiveCopyArgs"),
         "identify_tile_ranges": ("rasterize/tile_binned/tile_ranges.slang", "identifyTileRanges"),
         "bucket_count": ("rasterize/tile_binned/bucket_count.slang", "bucketCount"),
+    }
+    FORWARD_CHECKPOINTS = {
         "forward": ("rasterize/tile_binned/forward.slang", "forwardRasterize"),
+    }
+    FORWARD_NO_CHECKPOINTS = {
+        "forward": ("rasterize/tile_binned/forward.slang", "forwardRasterizeNoCheckpoints"),
     }
     SH_KERNELS = {"sh_forward": ("rasterize/tile_binned/sh_forward.slang", "shForward")}
     CULL_KERNELS = {
@@ -54,8 +59,8 @@ class Rasterizer(ComputePass):
                  raster: RasterResources, sh: SphericalHarmonicsResources | None,
                  scan: PrefixScan, sort: RadixSort, config: RasterConfig,
                  width: int, height: int, num_tiles_x: int, num_tiles_y: int,
-                 capacity: int) -> None:
-        extra = []
+                 capacity: int, write_checkpoints: bool = True) -> None:
+        extra = [self.FORWARD_CHECKPOINTS if write_checkpoints else self.FORWARD_NO_CHECKPOINTS]
         if sh is not None:
             extra.append(self.SH_KERNELS)
         if config.cluster_cull:
@@ -74,6 +79,7 @@ class Rasterizer(ComputePass):
         self.num_tiles_x = num_tiles_x
         self.num_tiles_y = num_tiles_y
         self._capacity = capacity
+        self._write_checkpoints = write_checkpoints
         self.camera_buffer = device.create_buffer(
             size=_CAMERA_BYTES,
             usage=spy.BufferUsage.shader_resource | spy.BufferUsage.unordered_access,
@@ -213,15 +219,16 @@ class Rasterizer(ComputePass):
                 num_tiles=num_tiles)
         self.sorted_values = sorted_values
 
-        with self._marker_group("bucket_scan"):
-            self._dispatch(k.bucket_count, "bucket_count",
-                thread_count=[num_tiles, 1, 1],
-                tile_start=r.tile_start.storage,
-                tile_end=r.tile_end.storage,
-                bucket_count=r.bucket_count.storage,
-                num_tiles=num_tiles)
-            self._scan.scan(n=num_tiles, in_buf=r.bucket_count,
-                            out_buf=r.bucket_offsets, total_buf=r.bucket_offset_total)
+        if self._write_checkpoints:
+            with self._marker_group("bucket_scan"):
+                self._dispatch(k.bucket_count, "bucket_count",
+                    thread_count=[num_tiles, 1, 1],
+                    tile_start=r.tile_start.storage,
+                    tile_end=r.tile_end.storage,
+                    bucket_count=r.bucket_count.storage,
+                    num_tiles=num_tiles)
+                self._scan.scan(n=num_tiles, in_buf=r.bucket_count,
+                                out_buf=r.bucket_offsets, total_buf=r.bucket_offset_total)
 
         with self._marker_group("rasterize"):
             # One warp per tile, two pixels per lane, two vertically adjacent tiles per workgroup.

@@ -210,11 +210,12 @@ def _train_scene(device, tmp_path, monkeypatch, residency: str) -> np.ndarray:
         app.pipeline.runtime.wait_for_idle()
         memory = app._report_memory()
         ram, cache = memory["host_ram"], memory["gpu_view_cache"]
-        assert ram["decoded_images_bytes"] == 4 * 16 * 16 * 3 * 4
+        assert ram["decoded_images_bytes"] == 4 * 16 * 16 * 4
         assert ram["linear_cache_bytes"] == 0
         packed_bytes = 2 * 16 * 16 * 4
         if residency == "stream":
-            assert ram["packed_training_images_bytes"] == packed_bytes
+            # 8-bit targets are shared zero-copy with the streaming upload map.
+            assert ram["packed_training_images_bytes"] == 0
             assert cache == {"training_images_bytes": 0, "structure_fields_bytes": 0}
         else:
             assert ram["packed_training_images_bytes"] == 0
@@ -230,3 +231,72 @@ def test_streamed_training_matches_resident(gpu_device, tmp_path, monkeypatch) -
     resident = _train_scene(gpu_device, tmp_path, monkeypatch, "gpu")
     streamed = _train_scene(gpu_device, tmp_path, monkeypatch, "stream")
     np.testing.assert_array_equal(resident, streamed)
+
+
+def test_viewer_skips_raster_checkpoints(gpu_device) -> None:
+    from trainer.backend.compute.execution import TILE_AREA, TILE_HEIGHT, TILE_WIDTH
+    from trainer.backend.memory import buffers as gpu_buffers
+
+    width = height = 64
+    max_splats = 128
+    max_sort_pairs = 4096
+    viewer = TrainingPipeline(gpu_device, width, height, max_splats=max_splats,
+                              max_sort_pairs=max_sort_pairs, viewer_only=True)
+    trainer = TrainingPipeline(gpu_device, width, height, max_splats=max_splats,
+                               max_sort_pairs=max_sort_pairs, viewer_only=False)
+
+    num_tiles = ((width + TILE_WIDTH - 1) // TILE_WIDTH) * ((height + TILE_HEIGHT - 1) // TILE_HEIGHT)
+    expected_saved = (gpu_buffers.max_raster_buckets(max_sort_pairs, num_tiles) * TILE_AREA - 1) * 8
+    viewer_ckpt = viewer.buffers.raster.raster_checkpoints
+    assert viewer_ckpt.storage.size == 8
+    assert trainer.buffers.raster.raster_checkpoints.storage.size - viewer_ckpt.storage.size == expected_saved
+
+    # Cluster >2 buckets of overlapping splats near the center to trigger bucket checkpoints.
+    rng = np.random.default_rng(0)
+    count = 80
+    state = dict(
+        means=np.column_stack((
+            rng.uniform(-0.15, 0.15, count),
+            rng.uniform(-0.15, 0.15, count),
+            rng.uniform(2.0, 4.0, count),
+        )).astype(np.float32),
+        log_scales=np.log(np.full((count, 3), 0.3, np.float32)),
+        rot_quats=np.tile(np.array([1.0, 0.0, 0.0, 0.0], np.float32), (count, 1)),
+        opacities=np.full(count, 0.5, np.float32),
+        color_logits=rng.uniform(-2.0, 2.0, (count, 3)).astype(np.float32),
+    )
+    sentinel = np.array([0xDEADBEEF, 0xCAFEBABE], dtype=np.uint32)
+    viewer_ckpt.storage.copy_from_numpy(sentinel)
+    bucket_sentinel = np.full(num_tiles, 0xAAAAAAAA, dtype=np.uint32)
+    viewer.buffers.raster.bucket_count.storage.copy_from_numpy(bucket_sentinel)
+    viewer.set_gaussians(**state)
+    trainer.set_gaussians(**state)
+
+    camera = simple_camera(width=width, height=height, eye=(0.0, 0.0, 0.0),
+                           target=(0.0, 0.0, 1.0), up=(0.0, 1.0, 0.0), fovy_degrees=60.0)
+    viewer.render(camera)
+    trainer.render(camera)
+
+    np.testing.assert_array_equal(viewer.read_output_image(), trainer.read_output_image())
+    np.testing.assert_array_equal(viewer_ckpt.to_numpy().view(np.uint32).reshape(-1), sentinel)
+    np.testing.assert_array_equal(
+        viewer.buffers.raster.bucket_count.to_numpy().view(np.uint32).reshape(-1), bucket_sentinel)
+
+    # Resizing the viewer keeps the stub allocation and skips checkpoint writes.
+    viewer.resize(max_splats=256, max_sort_pairs=8192)
+    assert viewer.buffers.raster.raster_checkpoints.storage.size == 8
+    viewer.buffers.raster.raster_checkpoints.storage.copy_from_numpy(sentinel)
+    viewer.set_gaussians(**state)
+    viewer.render(camera)
+    np.testing.assert_array_equal(viewer.read_output_image(), trainer.read_output_image())
+    np.testing.assert_array_equal(
+        viewer.buffers.raster.raster_checkpoints.to_numpy().view(np.uint32).reshape(-1), sentinel)
+
+    planned_viewer = estimate_pipeline_bytes(
+        viewer.shared_data_module, max_splats=max_splats, width=width, height=height,
+        sh_degree=0, max_sort_pairs=max_sort_pairs, viewer_only=True)
+    planned_viewer_large = estimate_pipeline_bytes(
+        viewer.shared_data_module, max_splats=2_600_000, width=1237, height=822,
+        sh_degree=2, max_sort_pairs=12_000_000, viewer_only=True)
+    assert planned_viewer <= sum(budget.allocated_bytes(viewer.buffers).values())
+    assert planned_viewer_large > 0

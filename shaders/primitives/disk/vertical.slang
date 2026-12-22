@@ -32,7 +32,7 @@ void diskForward(
     float3 color[1];
     float transmittance[1];
     uint processed[1];
-    blendForward<DiskSource, 1>(
+    blendForward<DiskSource, 1, true>(
         source, 0u, primitive_count, pixel_center, valid_pixel,
         pixel_slot, 0u, sorted_primitive_ids, checkpoints, extinction_hardness,
         color, transmittance, processed);

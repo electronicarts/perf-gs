@@ -292,9 +292,11 @@ SETTINGS: tuple[Setting, ...] = (
                  "fraction from step 1. No-op at --stbn-pixel-fraction 1.0.",
             minimum=0, maximum=20_000, speed=10, note="0 = no ramp"),
     Setting("image_residency", "training images", "perf", str, default="stream",
-            about="Streaming saves GPU memory. Keeping all training images on the GPU saves transfer time.",
-            choices=("stream", "gpu"), help="stream photos from host RAM and compute structure fields "
-            "when needed, or keep all training photos and their structure fields on the GPU."),
+            about="Streaming saves GPU memory. Encoded keeps compressed files in host RAM. Keeping all training images on the GPU saves transfer time.",
+            choices=("stream", "encoded", "gpu"), help="stream decoded photos from host RAM "
+            "and compute structure fields when needed, keep compressed image bytes in host "
+            "RAM and decode on demand, or keep all training photos and their structure fields "
+            "on the GPU."),
     Setting("adam_moments", "Adam moments", "perf", str, default="bf16",
             about="Precision of the optimizer state. bf16: the same quality with "
                   "0.7-1.7 GiB less memory, and slightly faster.",

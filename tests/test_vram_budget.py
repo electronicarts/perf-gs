@@ -205,18 +205,24 @@ def _train_scene(device, tmp_path, monkeypatch, residency: str) -> np.ndarray:
     app = TrainingApplication(args)
     app.prepare_training_context()
     try:
-        assert app._stream_targets == (residency == "stream")
+        assert app._stream_targets == (residency in ("stream", "encoded"))
         app.build_training_loop().launch_training_loop()
         app.pipeline.runtime.wait_for_idle()
         memory = app._report_memory()
         ram, cache = memory["host_ram"], memory["gpu_view_cache"]
-        assert ram["decoded_images_bytes"] == 4 * 16 * 16 * 3 * 4
         assert ram["linear_cache_bytes"] == 0
         packed_bytes = 2 * 16 * 16 * 4
-        if residency == "stream":
+        if residency == "encoded":
+            assert ram["decoded_images_bytes"] == 0
+            assert ram["encoded_images_bytes"] > 0
+            assert ram["packed_training_images_bytes"] == 0
+            assert cache == {"training_images_bytes": 0, "structure_fields_bytes": 0}
+        elif residency == "stream":
+            assert ram["decoded_images_bytes"] == 4 * 16 * 16 * 3 * 4
             assert ram["packed_training_images_bytes"] == packed_bytes
             assert cache == {"training_images_bytes": 0, "structure_fields_bytes": 0}
         else:
+            assert ram["decoded_images_bytes"] == 4 * 16 * 16 * 3 * 4
             assert ram["packed_training_images_bytes"] == 0
             assert cache["training_images_bytes"] >= packed_bytes
             assert cache["structure_fields_bytes"] >= 2 * packed_bytes
@@ -229,4 +235,6 @@ def test_streamed_training_matches_resident(gpu_device, tmp_path, monkeypatch) -
     monkeypatch.chdir(tmp_path)
     resident = _train_scene(gpu_device, tmp_path, monkeypatch, "gpu")
     streamed = _train_scene(gpu_device, tmp_path, monkeypatch, "stream")
+    encoded = _train_scene(gpu_device, tmp_path, monkeypatch, "encoded")
     np.testing.assert_array_equal(resident, streamed)
+    np.testing.assert_array_equal(resident, encoded)

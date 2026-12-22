@@ -536,24 +536,30 @@ def _resize_image(array: np.ndarray, width: int, height: int) -> np.ndarray:
     )
 
 
-def load_colmap_image(entry: ColmapImageEntry, image_dir: Path, width: int, height: int,
-               load_alpha: bool = False) -> np.ndarray:
-    """Read a PNG/JPG as float32 sRGB in [0, 1] at (width, height).
+def read_image_bytes(entry: ColmapImageEntry, image_dir: Path) -> bytes:
+    """Read raw compressed file bytes for a COLMAP image entry."""
+    path = image_dir / entry.image_name
+    if not path.exists():
+        raise FileNotFoundError(f"image not found: {path}")
+    return path.read_bytes()
 
-    (H, W, 4) when ``load_alpha`` and the image has alpha, else (H, W, 3). EXIF
-    orientation is ignored: rotating would disagree with the COLMAP intrinsics.
-    """
+
+def _decode_source_image(entry: ColmapImageEntry, image_dir: Path, width: int, height: int,
+                         load_alpha: bool, raw_bytes: bytes | None = None):
     import cv2
     path = image_dir / entry.image_name
     # IMREAD_COLOR collapses grayscale/alpha sources to 3-channel 8-bit BGR.
     flags = cv2.IMREAD_IGNORE_ORIENTATION | (
         cv2.IMREAD_UNCHANGED if load_alpha else cv2.IMREAD_COLOR)
-    array = cv2.imread(str(path), flags)
-    if array is None and path.exists():
-        # cv2.imread uses the ANSI file API on Windows; decode the bytes for non-code-page paths.
-        array = cv2.imdecode(np.fromfile(path, dtype=np.uint8), flags)
+    if raw_bytes is not None:
+        array = cv2.imdecode(np.frombuffer(raw_bytes, dtype=np.uint8), flags)
+    else:
+        array = cv2.imread(str(path), flags)
+        if array is None and path.exists():
+            # cv2.imread uses the ANSI file API on Windows; decode bytes for non-code-page paths.
+            array = cv2.imdecode(np.fromfile(path, dtype=np.uint8), flags)
     if array is None:
-        if not path.exists():
+        if raw_bytes is None and not path.exists():
             raise FileNotFoundError(f"image not found: {path}")
         raise OSError(f"failed to decode image: {path}")
 
@@ -572,15 +578,62 @@ def load_colmap_image(entry: ColmapImageEntry, image_dir: Path, width: int, heig
     maps = getattr(entry, "undistort_maps", None)
     remap_w, remap_h = (maps[0].shape[1], maps[0].shape[0]) if maps is not None else (width, height)
     array = _resize_image(array, remap_w, remap_h)
+    return array, array.shape[2], maps
+
+
+def _undistort_image(array: np.ndarray, maps, width: int, height: int) -> np.ndarray:
+    if maps is None:
+        return array
+    import cv2
+    remapped = cv2.remap(
+        array, maps[0], maps[1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE,
+    )
+    return _resize_image(remapped, width, height)
+
+
+def _to_float32_srgb(array: np.ndarray) -> np.ndarray:
+    import cv2
     # cv2.multiply frees the GIL numpy's cast holds; a bare scalar would only scale channel 0.
     if array.dtype.kind in "ui":
         scale = 1.0 / float(np.iinfo(array.dtype).max)
-        array = cv2.multiply(array, (scale,) * 4, dtype=cv2.CV_32F)
-    else:
-        array = array.astype(np.float32)
-    if maps is not None:
-        array = cv2.remap(
-            array, maps[0], maps[1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE,
-        )
-        array = _resize_image(array, width, height)
-    return np.ascontiguousarray(array)
+        return cv2.multiply(array, (scale,) * 4, dtype=cv2.CV_32F)
+    return array.astype(np.float32)
+
+
+def decode_colmap_image(raw_bytes: bytes, entry: ColmapImageEntry, image_dir: Path,
+                        width: int, height: int, load_alpha: bool = False) -> np.ndarray:
+    """Decode raw PNG/JPG bytes as float32 sRGB in [0, 1] at (width, height)."""
+    array, _, maps = _decode_source_image(
+        entry, image_dir, width, height, load_alpha, raw_bytes=raw_bytes)
+    array = _to_float32_srgb(array)
+    return np.ascontiguousarray(_undistort_image(array, maps, width, height))
+
+
+def decode_colmap_packed(raw_bytes: bytes, entry: ColmapImageEntry, image_dir: Path,
+                         width: int, height: int, load_alpha: bool = False) -> np.ndarray:
+    """Decode raw PNG/JPG bytes straight into contiguous uint8 RGBA for GPU upload."""
+    import cv2
+    array, channels, maps = _decode_source_image(
+        entry, image_dir, width, height, load_alpha, raw_bytes=raw_bytes)
+    if array.dtype == np.uint8:
+        array = _undistort_image(array, maps, width, height)
+        if channels == 3:
+            array = cv2.cvtColor(array, cv2.COLOR_RGB2RGBA)
+        return np.ascontiguousarray(array)
+    array = _undistort_image(_to_float32_srgb(array), maps, width, height)
+    if channels == 3:
+        alpha = np.ones((height, width, 1), dtype=np.float32)
+        array = np.concatenate((array, alpha), axis=-1)
+    return np.ascontiguousarray(np.clip(np.rint(array * 255.0), 0, 255).astype(np.uint8))
+
+
+def load_colmap_image(entry: ColmapImageEntry, image_dir: Path, width: int, height: int,
+               load_alpha: bool = False) -> np.ndarray:
+    """Read a PNG/JPG as float32 sRGB in [0, 1] at (width, height).
+
+    (H, W, 4) when ``load_alpha`` and the image has alpha, else (H, W, 3). EXIF
+    orientation is ignored: rotating would disagree with the COLMAP intrinsics.
+    """
+    array, _, maps = _decode_source_image(entry, image_dir, width, height, load_alpha)
+    array = _to_float32_srgb(array)
+    return np.ascontiguousarray(_undistort_image(array, maps, width, height))

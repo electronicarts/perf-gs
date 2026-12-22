@@ -9,7 +9,9 @@ import argparse
 import json
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -138,6 +140,7 @@ class TrainingApplication:
         self.target_textures: dict[int, Any] = {}
         self.structure_textures: dict[int, Any] = {}
         self._stream_targets = False
+        self._encoded_targets = False
         self._memory_summary: dict = {}
         self.learning_rate_schedule: LearningRateSchedule | None = None
         self.extinction_hardness_schedule: ExtinctionHardnessSchedule | None = None
@@ -388,6 +391,7 @@ class TrainingApplication:
             width=scene.width,
             height=scene.height,
             use_alpha=self.args.w_alpha > 0,
+            residency=self.args.image_residency,
         )
         if self.args.write_ground_truths:
             self.targets.write_ground_truths(self.paths.cameras)
@@ -426,7 +430,8 @@ class TrainingApplication:
         Lowering capacity changes the trained model, so it is a reported last resort; the
         viewer is budgeted at full capacity since it grows to the trainer's splat count."""
         args = self.args
-        self._stream_targets = args.image_residency == "stream"
+        self._encoded_targets = args.image_residency == "encoded"
+        self._stream_targets = args.image_residency in ("stream", "encoded")
         structure = self._densify_mode == DensificationMode.STRUCTURE_AWARE
         module = _module_for_reflection(self.device, session)
         target_bytes = 0 if self._stream_targets else (
@@ -470,8 +475,15 @@ class TrainingApplication:
         Packing runs on a thread pool but uploads stay on this thread: the device queue is
         shared with the viewer under ``gpu_lock`` and is not thread-safe."""
         pipeline = self._pipeline
-        targets = self._targets.srgb
         indices = self._sceneContext.train_indices
+        if self._encoded_targets:
+            encoded_bytes = self._targets.host_image_bytes()["encoded_images_bytes"]
+            print(f"[memory] {len(indices)} training targets encoded in host RAM: "
+                  f"{encoded_bytes / 1024**3:.2f} GiB")
+            self.target_textures = {}
+            self.structure_textures = self._structure_fields()
+            return
+        targets = self._targets.srgb
         # Streamed fields are derived per step on the GPU, never stored.
         resident_fields = (self._densify_mode == DensificationMode.STRUCTURE_AWARE
                            and not self._stream_targets)
@@ -795,10 +807,41 @@ class TrainingApplication:
         assert self.appearance_schedule is not None
         return self.appearance_schedule
 
+class _TargetPrefetcher:
+    """Decodes the next few encoded targets on background threads in exact draw order."""
+
+    def __init__(self, decode: Callable[[int], np.ndarray],
+                 draw_next: Callable[[], int], *,
+                 depth: int = 8, workers: int = 4) -> None:
+        self._decode = decode
+        self._draw_next = draw_next
+        self._depth = max(1, depth)
+        self._pool = ThreadPoolExecutor(max_workers=max(1, workers))
+        self._queue: deque[tuple[int, Future[np.ndarray]]] = deque()
+        self._fill()
+
+    def _fill(self) -> None:
+        while len(self._queue) < self._depth:
+            index = self._draw_next()
+            self._queue.append((index, self._pool.submit(self._decode, index)))
+
+    def next(self) -> tuple[int, np.ndarray]:
+        self._fill()
+        index, future = self._queue.popleft()
+        image = future.result()
+        self._fill()
+        return index, image
+
+    def close(self) -> None:
+        self._pool.shutdown(wait=True, cancel_futures=True)
+
+
 class TrainingLoop:
     """Executes optimizer steps, then scheduled mutations, then observations."""
 
     convergence: ConvergenceMonitor | None = None
+    _target_prefetcher: _TargetPrefetcher | None = None
+    _current_target: np.ndarray | None = None
 
     def __init__(
         self,
@@ -857,6 +900,8 @@ class TrainingLoop:
         pipeline = self.runtime.pipeline
         self.stbn_sampler = (StbnSampler(pipeline.stbn_config, pipeline.stbn_slices)
                              if pipeline.stbn_config.enabled else None)
+        self._target_prefetcher: _TargetPrefetcher | None = None
+        self._current_target: np.ndarray | None = None
 
         self.training_step = 0
         self.gaussian_count = scene.initial_gaussian_count
@@ -911,6 +956,10 @@ class TrainingLoop:
                     break
         except RunStopped:
             pass
+        finally:
+            if self._target_prefetcher is not None:
+                self._target_prefetcher.close()
+                self._target_prefetcher = None
 
         return self._complete_training_loop()
 
@@ -934,6 +983,9 @@ class TrainingLoop:
             f"training ended before reaching capture step {capture_step}")
 
     def _begin_training_loop(self) -> None:
+        if self.targets.encoded and self._target_prefetcher is None:
+            self._target_prefetcher = _TargetPrefetcher(
+                self.targets.packed, self.sampler.next)
         if self.args.wait_for_viewer:
             self.runtime.viewer.wait_for_start()
         self.runtime.viewer.set_training_active(True)
@@ -970,7 +1022,11 @@ class TrainingLoop:
 
     def _next_iteration(self) -> IterationContext:
         self.training_step += 1
-        camera_index = self.sampler.next()
+        if self._target_prefetcher is not None:
+            camera_index, self._current_target = self._target_prefetcher.next()
+        else:
+            camera_index = self.sampler.next()
+            self._current_target = None
         camera_entry = self.scene.colmapScene.images[camera_index]
         score = self._should_accumulate_structure(self.training_step)
         lr_step = min(self.training_step, self.schedule.config.optimization_steps)
@@ -1003,7 +1059,9 @@ class TrainingLoop:
         )
 
     def _prepare_iteration(self, context: IterationContext) -> None:
-        self.runtime.pipeline.targets.select(self.target_textures[context.camera_index])
+        target = (self._current_target if self._current_target is not None
+                  else self.target_textures[context.camera_index])
+        self.runtime.pipeline.targets.select(target)
 
         if context.step_number == 1:
             print(f"[determinism] iter 1 cam_idx={context.camera_index} (should match across same-seed runs)")

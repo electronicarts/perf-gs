@@ -13,10 +13,12 @@ from slangpy.reflection.lookup import resolve_element_type, resolve_program_layo
 
 from trainer.backend.compute.execution import (
     CLUSTER_SIZE,
+    PROBE_CELLS,
     RADIX_GLOBAL_HIST_SIZE,
     RADIX_PART_SIZE,
     RASTER_BUCKET_SIZE,
     SCAN_BLOCK_SIZE,
+    SEED_AOS_STRIDE,
     TILE_AREA,
     TILE_HEIGHT,
     TILE_WIDTH,
@@ -176,6 +178,7 @@ class GradientResources:
     seeds: dict[str, spy.NDBuffer]    # GRAD_2D_SEED_COMPONENTS, blend -> projection
     screen_x: spy.NDBuffer            # this step's screen-space gradient
     screen_y: spy.NDBuffer
+    seed_aos: spy.NDBuffer | None = None  # SEED_AOS_STRIDE floats/splat AoS for --fast-backward
 
     def param_kwargs(self) -> dict:
         return {f"grad_{name}": buffer.storage for name, buffer in self.params.items()}
@@ -188,9 +191,9 @@ class GradientResources:
 class LossResources:
     target_image: spy.Texture         # rgba8_unorm sRGB
     image_gradient: spy.Texture       # dL/dC
-    ssim_m1: spy.Texture
-    ssim_m2: spy.Texture
-    ssim_m3: spy.Texture
+    ssim_m1: spy.Texture | None
+    ssim_m2: spy.Texture | None
+    ssim_m3: spy.Texture | None
 
 
 @dataclass
@@ -246,7 +249,15 @@ class StructureSplitResources:
     split_factor_x: spy.NDBuffer
     split_factor_y: spy.NDBuffer
     split_factor_z: spy.NDBuffer
-    children_sum: spy.NDBuffer        # requested tail growth, read back for the overflow warning
+    children_sum: spy.NDBuffer        # [requested tail growth, optimizer-pruned count]
+    probe_slot: spy.NDBuffer | None = None
+    probe_slot_scratch: spy.NDBuffer | None = None
+    probe_seen_high: spy.NDBuffer | None = None
+    probe_lossgrad: spy.NDBuffer | None = None
+    probe_keep_bits: spy.NDBuffer | None = None
+
+    def swap_probe_slots(self) -> None:
+        self.probe_slot, self.probe_slot_scratch = self.probe_slot_scratch, self.probe_slot
 
 
 @dataclass
@@ -293,6 +304,8 @@ class GaussianBuffers:
     mip: MipResources | None = None
     eta: EtaResources | None = None
     structure: StructureSplitResources | None = None
+    ema_tail: spy.NDBuffer | None = None
+    all_visible: spy.NDBuffer | None = None
 
     @property
     def num_tiles(self) -> int:
@@ -454,6 +467,12 @@ def allocate(
     _allocator=None,
     *,
     ppisp_view_count: int = 0,
+    ssim_window: int = 11,
+    structure_probes: bool = False,
+    fast_backward: bool = False,
+    fused_backward_adam: bool = False,
+    batch_grad_accum: bool = False,
+    ema_tail: bool = False,
 ) -> GaussianBuffers:
     """Allocate everything forward, backward, Adam and densification use."""
     types = _reflect_types(shared_data_module)
@@ -490,9 +509,9 @@ def allocate(
     loss = LossResources(
         target_image=allocator.tex(spy.Format.rgba8_unorm, "target_image"),
         image_gradient=allocator.tex(spy.Format.rgba32_float, "dL_dC"),
-        ssim_m1=allocator.tex(spy.Format.rgba32_float, "ssim_m1"),
-        ssim_m2=allocator.tex(spy.Format.rgba32_float, "ssim_m2"),
-        ssim_m3=allocator.tex(spy.Format.rgba32_float, "ssim_m3"),
+        ssim_m1=allocator.tex(spy.Format.rgba32_float, "ssim_m1") if ssim_window == 11 else None,
+        ssim_m2=allocator.tex(spy.Format.rgba32_float, "ssim_m2") if ssim_window == 11 else None,
+        ssim_m3=allocator.tex(spy.Format.rgba32_float, "ssim_m3") if ssim_window == 11 else None,
     )
     ppisp = None
     if ppisp_view_count:
@@ -502,10 +521,15 @@ def allocate(
             moments=allocator.typed_buffer("ppisp.moments", "float", ppisp_view_count * PPISP_PARAMS * 2),
             gradients=allocator.fixed_buffer("ppisp.gradients", PPISP_GRADIENT_SHARDS * PPISP_PARAMS),
         )
-    grad_params = {name: allocator.fixed_buffer(f"grad_buffers[{name}]", max_splats)
+    stub_grads = fused_backward_adam and ppisp_view_count == 0 and not batch_grad_accum
+    grad_cap = 1 if stub_grads else max_splats
+    grad_params = {name: allocator.fixed_buffer(f"grad_buffers[{name}]", grad_cap)
                    for name in GRAD_SCALAR_COMPONENTS}
-    grad_seeds = {name: allocator.fixed_buffer(f"grad_2d_seed_buffers[{name}]", max_splats)
-                  for name in GRAD_2D_SEED_COMPONENTS}
+    grad_seeds = ({} if fast_backward else
+                  {name: allocator.fixed_buffer(f"grad_2d_seed_buffers[{name}]", max_splats)
+                   for name in GRAD_2D_SEED_COMPONENTS})
+    seed_aos = (allocator.typed_buffer("gradients.seed_aos", "float", max_splats * SEED_AOS_STRIDE)
+                if fast_backward else None)
     adam_state = allocator.typed_buffer("adam.state", types.adam, max_splats)
 
     grad_mean_2d_mag = allocator.fixed_buffer("densification.grad_mean_2d_mag", max_splats)
@@ -513,8 +537,9 @@ def allocate(
     blend_weight = allocator.fixed_buffer("densification.blend_weight", max_splats)
     gradients = GradientResources(
         params=grad_params, seeds=grad_seeds,
-        screen_x=allocator.fixed_buffer("grad_2d_x_iter", max_splats),
-        screen_y=allocator.fixed_buffer("grad_2d_y_iter", max_splats),
+        screen_x=allocator.fixed_buffer("grad_2d_x_iter", grad_cap),
+        screen_y=allocator.fixed_buffer("grad_2d_y_iter", grad_cap),
+        seed_aos=seed_aos,
     )
     filter_3d = allocator.typed_buffer("primitive.filter_3d", "float", max_splats)
     primitive = PrimitiveStorage(primitive_values, active_count, filter_3d, types.gaussian_layout)
@@ -557,7 +582,17 @@ def allocate(
             split_factor_x=allocator.uint_buffer("split_factor_x", max_splats),
             split_factor_y=allocator.uint_buffer("split_factor_y", max_splats),
             split_factor_z=allocator.uint_buffer("split_factor_z", max_splats),
-            children_sum=allocator.uint_buffer("densify_children_sum", 1),
+            children_sum=allocator.uint_buffer("densify_children_sum", 2),
+            probe_slot=(allocator.uint_buffer("structure.probe_slot", max_splats)
+                        if structure_probes else None),
+            probe_slot_scratch=(allocator.uint_buffer("structure.probe_slot_scratch", max_splats)
+                                if structure_probes else None),
+            probe_seen_high=(allocator.uint_buffer("structure.probe_seen_high", max_splats * PROBE_CELLS)
+                             if structure_probes else None),
+            probe_lossgrad=(allocator.typed_buffer("structure.probe_lossgrad", "float", max_splats * PROBE_CELLS)
+                            if structure_probes else None),
+            probe_keep_bits=(allocator.uint_buffer("structure.probe_keep_bits", max_splats)
+                             if structure_probes else None),
         )
 
     sh = None
@@ -568,7 +603,9 @@ def allocate(
             rest_floats=sh_rest_floats,
             feat_uints=feat_uints,
             features_rest=allocator.uint_buffer("sh.features_rest", max_splats * feat_uints),
-            features_rest_grad=allocator.uint_buffer("sh.features_rest_grad", max_splats * feat_uints),
+            features_rest_grad=allocator.uint_buffer(
+                "sh.features_rest_grad",
+                1 if stub_grads else max_splats * feat_uints),
             # fp32 (or bf16-pair) moments: fp16 underflows the tiny SH v = g^2.
             adam_rest=allocator.uint_buffer("sh.adam_rest", max_splats * moment_planes),
             moment_planes=moment_planes,
@@ -593,6 +630,10 @@ def allocate(
         cluster_visible=_all_clusters_visible(allocator, max_splats),
     )
 
+    ema_tail_buf = (allocator.typed_buffer("ema_tail_buf", "float4", max_splats)
+                    if ema_tail else None)
+    all_visible = _all_clusters_visible(allocator, max_splats) if batch_grad_accum else None
+
     active_count.copy_from_numpy(np.zeros(1, dtype=np.uint32))
     sort.stats.copy_from_numpy(np.zeros(2, dtype=np.uint32))
     raster.depth_sort.stats.copy_from_numpy(np.zeros(2, dtype=np.uint32))
@@ -603,7 +644,7 @@ def allocate(
         primitive=primitive, scan=scan, sort=sort, raster=raster, sh=sh,
         backward=backward, gradients=gradients, loss=loss, adam=adam,
         densification=densification, mip=mip, eta=eta, structure=structure,
-        ppisp=ppisp,
+        ppisp=ppisp, ema_tail=ema_tail_buf, all_visible=all_visible,
     )
 
 

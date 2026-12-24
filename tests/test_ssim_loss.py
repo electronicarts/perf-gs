@@ -18,21 +18,19 @@ import numpy as np
 import pytest
 
 from _pipeline_testkit import TestPipeline
-from trainer.config.config import LossConfig
+from trainer.config.config import LossConfig, StbnConfig, StbnVariables
+from trainer.backend.render.stbn_table import StbnSpec, selected_volume
 from trainer.data.dataset import simple_camera
 
 
-WINDOW_RADIUS = 5
 SIGMA = 1.5
 C1 = 0.0001
 C2 = 0.0009
 LAMBDA_SSIM = 0.2
-LAMBDA_L2 = 0.0
-W_ALPHA = 0.0
 
 
-def _gauss_1d() -> np.ndarray:
-    d = np.arange(-WINDOW_RADIUS, WINDOW_RADIUS + 1, dtype=np.float64)
+def _gauss_1d(radius: int) -> np.ndarray:
+    d = np.arange(-radius, radius + 1, dtype=np.float64)
     return np.exp(-0.5 * (d * d) / (SIGMA * SIGMA))
 
 
@@ -41,7 +39,7 @@ def _zero_pad_conv2d(img: np.ndarray, k2d: np.ndarray) -> np.ndarray:
     nothing; the window weight is not renormalized), as in 3DGS's F.conv2d.
     img: (H,W,C). Naive 2D — the reference."""
     H, W = img.shape[:2]
-    R = WINDOW_RADIUS
+    R = k2d.shape[0] // 2
     padded = np.pad(img, ((R, R), (R, R), (0, 0)))
     out = np.zeros_like(img)
     for di in range(-R, R + 1):
@@ -50,10 +48,10 @@ def _zero_pad_conv2d(img: np.ndarray, k2d: np.ndarray) -> np.ndarray:
     return out
 
 
-def _ssim_grad_reference(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+def _ssim_grad_reference(x: np.ndarray, y: np.ndarray, radius: int, l2_weight: float) -> np.ndarray:
     """NumPy reference for dL_dC of the (1 - SSIM) term, sum-over-pixels
     convention. Mirrors ssim_loss.slang exactly (naive 2D window)."""
-    g1 = _gauss_1d()
+    g1 = _gauss_1d(radius)
     k2d = np.outer(g1, g1)                       # unnormalized 2D Gaussian
     w_sum = k2d.sum()
     inv_w = 1.0 / w_sum
@@ -89,8 +87,8 @@ def _ssim_grad_reference(x: np.ndarray, y: np.ndarray) -> np.ndarray:
     grad_ssim = -(cm1 + x * cm2 + y * cm3)
     grad_l1 = np.sign(x - y)
     grad = (1.0 - LAMBDA_SSIM) * grad_l1 + LAMBDA_SSIM * grad_ssim
-    if LAMBDA_L2 > 0.0:
-        grad += LAMBDA_L2 * 2.0 * (x - y)
+    if l2_weight > 0.0:
+        grad += l2_weight * 2.0 * (x - y)
     return grad
 
 
@@ -122,7 +120,10 @@ def _target(h: int, w: int) -> np.ndarray:
 
 
 @pytest.mark.parametrize("size", [(24, 24), (40, 23)], ids=["square", "partial_tiles"])
-def test_ssim_grad_matches_reference(gpu_device, size: tuple[int, int]):
+@pytest.mark.parametrize("window", [11, 3])
+@pytest.mark.parametrize("l2_weight,alpha_weight", [(0.0, 0.0), (0.6, 0.25)])
+def test_ssim_grad_matches_reference(gpu_device, size: tuple[int, int], window: int,
+                                     l2_weight: float, alpha_weight: float):
     W, H = size
     device = gpu_device
 
@@ -130,8 +131,9 @@ def test_ssim_grad_matches_reference(gpu_device, size: tuple[int, int]):
         device=device, width=W, height=H, max_splats=16,
         loss_config=LossConfig(
             ssim_weight=LAMBDA_SSIM,
-            alpha_weight=W_ALPHA,
-            l2_weight=LAMBDA_L2,
+            alpha_weight=alpha_weight,
+            l2_weight=l2_weight,
+            ssim_window=window,
         ),
     )
     pipeline.set_primitive_from_numpy(**_scene())
@@ -146,14 +148,58 @@ def test_ssim_grad_matches_reference(gpu_device, size: tuple[int, int]):
     device.wait_for_idle()
 
     # Rendered image the shader saw (sRGB in .rgb).
-    x = pipeline.buffers.raster.output_image.to_numpy()[..., :3].astype(np.float64)
+    rendered = pipeline.buffers.raster.output_image.to_numpy().astype(np.float64)
+    x = rendered[..., :3]
     # target_image is rgba8_unorm: the shader reads the uint8-quantized target
     # (round/255), so the reference uses that same quantized value.
     y = np.rint(target.astype(np.float64) * 255.0).clip(0, 255) / 255.0
 
-    dL_dC_gpu = pipeline.buffers.loss.image_gradient.to_numpy()[..., :3].astype(np.float64)
-    dL_dC_ref = _ssim_grad_reference(x, y)
+    gradient = pipeline.buffers.loss.image_gradient.to_numpy().astype(np.float64)
+    dL_dC_gpu = gradient[..., :3]
+    dL_dC_ref = _ssim_grad_reference(x, y, window // 2, l2_weight)
 
     # SSIM stats blow up near flat regions (D -> C2), so use a rel tolerance
     # with an absolute floor. Float32 shader vs float64 reference.
     np.testing.assert_allclose(dL_dC_gpu, dL_dC_ref, rtol=2e-3, atol=2e-4)
+    np.testing.assert_allclose(gradient[..., 3], alpha_weight * np.sign(rendered[..., 3] - 1.0))
+    assert (pipeline.buffers.loss.ssim_m1 is None) == (window == 3)
+
+
+def test_fused_ssim_stbn_mask_and_weight(gpu_device):
+    w, h = 24, 24
+    config = StbnConfig(source="white", select_mode="tile_rank", pixel_fraction=0.5)
+    pipeline = TestPipeline(device=gpu_device, width=w, height=h, max_splats=16,
+                            loss_config=LossConfig(ssim_window=3), stbn_config=config)
+    pipeline.set_primitive_from_numpy(**_scene())
+    pipeline.targets.set_image(_target(h, w))
+    camera = simple_camera(width=w, height=h, eye=(0, 0, 0), target=(0, 0, 1))
+    pipeline.forward_and_loss(camera)
+    pipeline.device.wait_for_idle()
+    dense = pipeline.buffers.loss.image_gradient.to_numpy().copy()
+    from trainer.backend.compute.execution import TILE_AREA
+    half_tile = TILE_AREA // 2
+    pipeline.forward_and_loss(camera, StbnVariables(slice_index=0, pixels_per_tile=half_tile))
+    pipeline.device.wait_for_idle()
+    sparse = pipeline.buffers.loss.image_gradient.to_numpy()
+    mask = selected_volume(StbnSpec(source="white", select_mode="tile_rank", fraction=0.5), half_tile)[0, :h, :w]
+    np.testing.assert_allclose(sparse, np.where(mask[..., None], dense * 2.0, 0.0), atol=1e-6)
+
+
+def test_ssim_schedule_restores_full_window(gpu_device):
+    w, h = 24, 23
+    p = TestPipeline(device=gpu_device, width=w, height=h, max_splats=16,
+                     loss_config=LossConfig(ssim_window=3, ssim_window_until=1))
+    assert p.buffers.loss.ssim_m1 is not None
+    p.set_primitive_from_numpy(**_scene())
+    gt = _target(h, w)
+    p.targets.set_image(gt)
+    camera = simple_camera(width=w, height=h, eye=(0, 0, 0), target=(0, 0, 1))
+    y = np.rint(gt.astype(np.float64) * 255.0) / 255.0
+    for iteration, radius in ((0, 1), (1, 5)):
+        p.optimizer.step_count = iteration
+        p.forward_and_loss(camera)
+        p.device.wait_for_idle()
+        x = p.read_output_image()[..., :3].astype(np.float64)
+        gradient = p.buffers.loss.image_gradient.to_numpy()[..., :3]
+        np.testing.assert_allclose(gradient, _ssim_grad_reference(x, y, radius, 0.0),
+                                   rtol=2e-3, atol=2e-4)

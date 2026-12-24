@@ -36,6 +36,9 @@ class Ppisp(ComputePass):
         self._gradient_dtype = fixed_point_format(kernels.session).dtype
         self._slots = {index: slot for slot, index in enumerate(views)}
         self._visits = [0] * len(views)
+        self.set_image_size(width, height)
+
+    def set_image_size(self, width: int, height: int) -> None:
         self._threads = [width, height, 1]
         self._frame_dim = spy.uint2(width, height)
         self._inv_pixels = 1.0 / (width * height)

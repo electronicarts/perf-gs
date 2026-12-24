@@ -30,6 +30,46 @@ def validate_training_config(args: argparse.Namespace, *, n_cams: int, n_train: 
         raise ConfigError(f"--max-splats must be >= 1, got {args.max_splats}.")
     if not 0.0 < args.final_splat_fraction <= 1.0:
         raise ConfigError("--final-splat-fraction must be in (0, 1].")
+    if not 0.0 < args.compact_box_mult <= 1.0:
+        raise ConfigError("--compact-box-mult must be in (0, 1].")
+    if args.compact_box_until < 0:
+        raise ConfigError("--compact-box-until must be nonnegative.")
+    if args.ssim_window_until < 0 or (args.ssim_window_until and args.ssim_window != 3):
+        raise ConfigError("--ssim-window-until must be nonnegative and requires --ssim-window 3 when nonzero.")
+    if not 0.0 <= args.optimizer_prune_fraction < 1.0:
+        raise ConfigError("--optimizer-prune-fraction must be in [0, 1).")
+    if args.optimizer_prune_fraction and mode != DensificationMode.STRUCTURE_AWARE:
+        raise ConfigError("--optimizer-prune-fraction requires structure-aware densification.")
+    if args.probe_splitting and mode != DensificationMode.STRUCTURE_AWARE:
+        raise ConfigError("--probe-splitting requires structure-aware densification.")
+    if not 0.0 <= args.adam_beta1 < 1.0:
+        raise ConfigError("--adam-beta1 must be in [0, 1).")
+    if not 0.0 < args.adam_beta2 < 1.0:
+        raise ConfigError("--adam-beta2 must be in (0, 1).")
+    if args.adam_eps <= 0.0:
+        raise ConfigError("--adam-eps must be > 0.")
+    if not 0.0 <= args.ema_decay < 1.0:
+        raise ConfigError("--ema-decay must be in [0, 1).")
+    if not 1 <= args.fused_binning_depth_bits <= 24:
+        raise ConfigError("--fused-binning-depth-bits must be in [1, 24].")
+    if args.screen_grad_every < 1:
+        raise ConfigError("--screen-grad-every must be >= 1.")
+    if args.sad_eta_low < 0.0 or args.sad_eta_high <= args.sad_eta_low:
+        raise ConfigError("--sad-eta-low must be >= 0 and strictly less than --sad-eta-high.")
+    scales = args.res_downscales or []
+    cutoffs = args.res_downscale_until or []
+    if len(scales) != len(cutoffs):
+        raise ConfigError("--res-downscales and --res-downscale-until must have the same length.")
+    if any(s < 1.0 for s in scales) or any(a <= b for a, b in zip(scales, scales[1:])):
+        raise ConfigError("--res-downscales must be >= 1 and strictly decreasing.")
+    if any(u < 1 for u in cutoffs) or any(a >= b for a, b in zip(cutoffs, cutoffs[1:])):
+        raise ConfigError("--res-downscale-until must be >= 1 and strictly increasing.")
+    batch_sizes = args.batch_sizes or [1]
+    batch_until = args.batch_size_until or []
+    if len(batch_sizes) != len(batch_until) + 1 or any(b < 1 for b in batch_sizes):
+        raise ConfigError("--batch-sizes must contain positive ints with len == len(--batch-size-until) + 1.")
+    if any(u < 1 for u in batch_until) or any(a >= b for a, b in zip(batch_until, batch_until[1:])):
+        raise ConfigError("--batch-size-until must be >= 1 and strictly increasing.")
     # The radix sort dispatches one group per 2,048 keys along a single GPU dimension.
     max_pairs = 65_535 * 2_048
     if args.max_sort_pairs is not None and not 1 <= args.max_sort_pairs <= max_pairs:

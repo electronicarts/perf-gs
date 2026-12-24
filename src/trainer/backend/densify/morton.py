@@ -41,23 +41,25 @@ class MortonReorder(ComputePass):
 
     KERNELS = {
         "snapshot_count": ("densify/densify_dispatch.slang", "snapshotCount"),
-        "encode": (_MORTON, "mortonEncode"),
+        "encode30": (_MORTON, "mortonEncode30"),
         "scatter_gaussian": (_MORTON, "mortonScatterGaussian"),
         "scatter_adam": (_MORTON, "mortonScatterAdam"),
         "scatter_features": (_MORTON, "mortonScatterFeatures"),
         "scatter_adam_rest": (_MORTON, "mortonScatterAdamRestPlanes"),
         "scatter_eta": (_MORTON, "mortonScatterEta"),
+        "scatter_probe_slot": (_MORTON, "mortonScatterProbeSlot"),
     }
 
     def __init__(self, commands: CommandRecorder, kernels: KernelLibrary, *,
                  primitive: PrimitiveStorage, adam: AdamResources,
                  eta: EtaResources | None, sh: SphericalHarmonicsResources | None,
                  sort: RadixSort, scan: PrefixScan, arena: ArenaCommitter,
-                 capacity: int) -> None:
+                 capacity: int, structure=None) -> None:
         super().__init__(commands, kernels)
         self._primitive = primitive
         self._adam = adam
         self._eta = eta
+        self._structure = structure
         self._sh = sh
         self._sort = sort
         self._count = scan.resources.total
@@ -81,17 +83,16 @@ class MortonReorder(ComputePass):
                 thread_count=[1, 1, 1],
                 src=primitive.active_count.storage,
                 dst=count.storage)
-            self._dispatch(k.encode, "morton_encode",
+            self._dispatch(k.encode30, "morton_encode30",
                 thread_count=[capacity, 1, 1],
                 gaussians=primitive.values.storage,
                 count_buf=count.storage,
                 keys_lo=pairs.keys_lo.storage,
-                keys_hi=pairs.keys_hi.storage,
                 values=pairs.values.storage,
                 world_min=spy.math.float3(*world_min.tolist()),
                 inv_extent=spy.math.float3(*inv_extent.tolist()),
                 max_splats=capacity)
-            _, _, order = self._sort.sort(count)
+            _, _, order = self._sort.sort(count, key_bits=30)
 
             self._dispatch(k.scatter_gaussian, "morton_scatter_gaussian",
                 thread_count=[capacity, 1, 1],
@@ -132,6 +133,15 @@ class MortonReorder(ComputePass):
                     **self._eta.scatter_kwargs(),
                     max_splats=capacity)
                 self._commands.after_submit(self._eta.swap)
+                if self._structure is not None and self._structure.probe_slot is not None:
+                    self._dispatch(k.scatter_probe_slot, "morton_scatter_probe_slot",
+                        thread_count=[capacity, 1, 1],
+                        probe_slot_in=self._structure.probe_slot.storage,
+                        sorted_values=order.storage,
+                        count_buf=count.storage,
+                        probe_slot_out=self._structure.probe_slot_scratch.storage,
+                        max_splats=capacity)
+                    self._commands.after_submit(self._structure.swap_probe_slots)
 
     def reorder(self, world_min, world_max, carry_eta: bool = False) -> None:
         """Sort by each mean's Morton code inside the given box; a stale box only degrades locality."""

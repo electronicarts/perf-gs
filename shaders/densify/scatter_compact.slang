@@ -134,3 +134,26 @@ void scatterCompactAdamRestPlanes(
         adam_rest_out[plane * max_splats + dst] =
             adam_rest_in[(first_plane + plane) * max_splats + i];
 }
+
+static const uint INVALID_PROBE_SLOT = 0xFFFFFFFFu;
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void scatterCompactProbeSlot(
+    uint3 dtid: SV_DispatchThreadID,
+    StructuredBuffer<uint> valid_mask,
+    StructuredBuffer<uint> scan,
+    StructuredBuffer<uint> action,
+    StructuredBuffer<uint> pre_count_buf,
+    StructuredBuffer<uint> probe_slot_in,
+    RWStructuredBuffer<uint> probe_slot_out,
+    uniform uint max_splats)
+{
+    uint i = dtid.x;
+    if (i >= max_splats) return;
+    if (valid_mask[i] == 0u) return;
+    uint dst = scan[i];
+    bool carry = (i < pre_count_buf[0]) &&
+                 (action[i] == ACTION_KEEP || action[i] == ACTION_CLONE);
+    probe_slot_out[dst] = carry ? probe_slot_in[i] : INVALID_PROBE_SLOT;
+}

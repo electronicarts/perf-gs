@@ -17,6 +17,7 @@ import numpy as np
 import pytest
 
 from _pipeline_testkit import TestPipeline
+from _gpu_testkit import get_slang_session
 from trainer.backend.compute.fixed_point import fixed_point_format
 from trainer.config.config import DensifyConfig, StructureConfig
 from trainer.data.dataset import simple_camera
@@ -115,6 +116,129 @@ def test_anisotropic_split_child_count(gpu_device) -> None:
     actions = _count_actions(p, pre_count)
     assert actions["n_split"] == 1, f"expected 1 split, got {actions}"
     assert _count(p) == 4, f"expected 4 grid children, got {_count(p)}"
+
+
+@pytest.mark.parametrize("bf16", [False, True])
+def test_optimizer_prune_ranks_eligible_gaussians_and_carries_state(gpu_device, bf16):
+    defines = {"TRACK_OPACITY_MOMENT_AGE": "1"}
+    if bf16:
+        defines["ADAM_MOMENTS_BF16"] = "1"
+    p = TestPipeline(device=gpu_device, width=64, height=64, max_splats=16,
+                     slang_session=get_slang_session(gpu_device, defines))
+    means = np.zeros((8, 3), dtype=np.float32)
+    means[:, 0] = np.arange(8) * 0.1
+    means[:, 2] = 3.0
+    p.set_primitive_from_numpy(
+        means=means, log_scales=np.log(np.full((8, 3), 0.1, dtype=np.float32)),
+        rot_quats=np.tile(np.array([1, 0, 0, 0], np.float32), (8, 1)),
+        opacities=np.full(8, 0.5, np.float32), color_logits=np.zeros((8, 3), np.float32),
+    )
+    # Parent 0 must be protected even with the smallest sensitivity. Its clone has fresh moments.
+    _set_eta(p, 0, n_total=10, n_high=10, eta_max=(2.0, 0.0, 0.0))
+    vis = np.zeros(16, np.uint32)
+    vis[:7] = 1  # 7 is unobserved, 6 is too young, 5 has zero second moment.
+    p.buffers.densification.visibility_count.copy_from_numpy(vis)
+    words = np.zeros((16, 15 if bf16 else 29), np.uint32)
+    v = np.array([0.00001, 0.001, 0.003, 0.002, 0.004, 0, 0.00001, 0.00001], np.float32)
+    # Equal ages initially except 2: it has a larger raw v, but a smaller bias-corrected score than 3.
+    words[:8, -1] = [100, 100, 400, 100, 100, 100, 2, 100]
+    words[:8, 10 if bf16 else 21] = v.view(np.uint32) & 0xFFFF0000 if bf16 else v.view(np.uint32)
+    p.buffers.adam.state.storage.copy_from_numpy(words.reshape(-1))
+    stats = p.structure_densifier.densify(StructureConfig(dense_scale=0.2, opacity_cap=0.0,
+                                                         optimizer_prune_fraction=0.25))
+    assert stats["optimizer_pruned"] == 2
+    p.device.wait_for_idle()
+    actions = p.buffers.densification.actions.to_numpy().reshape(-1)[:8]
+    assert actions[0] == 2
+    np.testing.assert_array_equal(np.flatnonzero(actions == 3), [1, 2])
+    assert p.primitives.count() == 7  # eight parents, one clone, two removals
+    records = p.primitives.read()
+    np.testing.assert_allclose(np.sort(records["mean"][:, 0]), means[[0, 0, 3, 4, 5, 6, 7], 0])
+    ages = np.frombuffer(p.buffers.adam.state.to_numpy().tobytes(), np.uint32).reshape(16, -1)[:7, -1]
+    np.testing.assert_array_equal(ages, [100, 100, 100, 100, 2, 100, 0])
+    # Opacity cap resets the age along with the second moment.
+    p.cap_opacity(0.8)
+    p.device.wait_for_idle()
+    ages = np.frombuffer(p.buffers.adam.state.to_numpy().tobytes(), np.uint32).reshape(16, -1)[:7, -1]
+    np.testing.assert_array_equal(ages, 0)
+    p.optimizer.zero_grad()
+    p.targets.set_image(np.zeros((64, 64, 3), dtype=np.float32))
+    p.train_step(simple_camera(width=64, height=64, eye=(0, 0, 0), target=(0, 0, 1)))
+    p.device.wait_for_idle()
+    ages = np.frombuffer(p.buffers.adam.state.to_numpy().tobytes(), np.uint32).reshape(16, -1)[:7, -1]
+    np.testing.assert_array_equal(ages, 1)
+
+
+def test_probe_splitting_selective_children_and_preserve_parent(gpu_device) -> None:
+    """Only lattice cells passing both probe thresholds emit children; if all
+    27 probes reject, the parent stays untouched instead of vanishing."""
+    p = TestPipeline(
+        device=gpu_device, width=64, height=64, max_splats=16,
+        structure_config=StructureConfig(probe_splitting=True),
+    )
+    means = np.array([[0.0, 0.0, 3.0], [0.5, 0.0, 3.0]], dtype=np.float32)
+    p.set_primitive_from_numpy(
+        means=means,
+        log_scales=np.log(np.full((2, 3), 0.1, dtype=np.float32)),
+        rot_quats=np.tile(np.array([1, 0, 0, 0], np.float32), (2, 1)),
+        opacities=np.full(2, 0.9, np.float32),
+        color_logits=np.zeros((2, 3), np.float32),
+    )
+    b = p.buffers
+    # Both parents ask for 2x2x1 = 4 cells (cx in {0,2}, cy in {0,2}, cz=1).
+    for buf, vals in (
+        (b.eta.n_total, [10, 10]),
+        (b.eta.components["n_high"], [10, 10]),
+        (b.eta.components["max_x"], [int(4.0 * 65536), int(4.0 * 65536)]),
+        (b.eta.components["max_y"], [int(4.0 * 65536), int(4.0 * 65536)]),
+        (b.eta.components["max_z"], [0, 0]),
+    ):
+        arr = np.zeros(p.max_splats, np.uint32)
+        arr[:2] = vals
+        buf.copy_from_numpy(arr)
+    fmt = fixed_point_format(p.device)
+    vis = np.zeros(p.max_splats, np.uint32)
+    vis[:2] = 1
+    b.densification.visibility_count.copy_from_numpy(vis)
+    mag = np.zeros(p.max_splats, fmt.dtype)
+    mag[:2] = int(1.0 * fmt.scale)
+    b.densification.grad_mean_2d_mag.copy_from_numpy(mag)
+
+    slots = np.full(p.max_splats, 0xFFFFFFFF, np.uint32)
+    slots[:2] = [0, 1]
+    b.structure.probe_slot.copy_from_numpy(slots)
+    seen_high = np.zeros(p.max_splats * 27, np.uint32)
+    lossgrad = np.zeros(p.max_splats * 27, np.float32)
+    # Parent 0: only 2 of the 4 corner cells (0,0,1) and (2,2,1) pass -> 2 children.
+    cell_a = 0 * 9 + 0 * 3 + 1
+    cell_b = 2 * 9 + 2 * 3 + 1
+    cell_c = 0 * 9 + 2 * 3 + 1
+    cell_d = 2 * 9 + 0 * 3 + 1
+    for cid in (cell_a, cell_b):
+        seen_high[cid] = (10 << 16) | 10
+        lossgrad[cid] = 10.0
+    for cid in (cell_c, cell_d):
+        seen_high[cid] = (0 << 16) | 10
+        lossgrad[cid] = 10.0
+    # Parent 1: all 4 cells observed with zero high votes -> 0 kept -> parent preserved.
+    for cid in (cell_a, cell_b, cell_c, cell_d):
+        seen_high[27 + cid] = (0 << 16) | 10
+        lossgrad[27 + cid] = 10.0
+    b.structure.probe_seen_high.copy_from_numpy(seen_high)
+    b.structure.probe_lossgrad.copy_from_numpy(lossgrad)
+
+    p.structure_densifier.densify(StructureConfig(
+        tau_split=0.8, tau_prune=0.8, split_power=0.5, max_split_factor=2,
+        dense_scale=0.0, probe_splitting=True, probe_split_ratio=0.6, probe_loss_ratio=0.7,
+    ))
+    p.device.wait_for_idle()
+    # Parent 0 -> 2 children (net +1); Parent 1 -> kept as 1 (net +0). Total = 3.
+    assert _count(p) == 3, f"expected 3 survivors, got {_count(p)}"
+    records = p.primitives.read()
+    xs = np.sort(records["mean"][:, 0])
+    # Parent 0 split children sit on diagonal x = -/+ offset; parent 1 stays at x = 0.5.
+    assert xs[2] == pytest.approx(0.5, abs=1e-5)
+    assert xs[0] < 0.0 < xs[1] < 0.5
 
 
 def test_small_gaussian_clones_not_splits(gpu_device) -> None:
@@ -758,7 +882,9 @@ def test_eta_max_scale_is_independent_of_int32_fixed_point(gpu_device) -> None:
         eta_n_high=b.eta.components["n_high"].storage, eta_n_low=b.eta.components["n_low"].storage,
         eta_max_x=b.eta.components["max_x"].storage, eta_max_y=b.eta.components["max_y"].storage,
         eta_max_z=b.eta.components["max_z"].storage, eta_n_total=b.eta.n_total.storage,
-        opacity_threshold=0.05, per_view_grad_thresh=0.0, pass_idx=0, max_splats=p.max_splats,
+        opacity_threshold=0.05, per_view_grad_thresh=0.0,
+        eta_high_threshold=1.0, eta_low_threshold=0.1,
+        pass_idx=0, max_splats=p.max_splats,
     )
     p.runtime.wait_for_idle()
     i32_eta = {k: int(_read_eta(p, 1)[k][0]) for k in ("max_x", "max_y", "max_z")}

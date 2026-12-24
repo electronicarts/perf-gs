@@ -184,3 +184,206 @@ void splitAnisotropicSH(
             shInheritRest(dst, i, rest_floats, max_splats, features_rest, adam_rest);
     }
 }
+
+uint3 probeAxisPartition(uint n)
+{
+    return uint3(n >> 1u, n & 1u, n >> 1u);
+}
+
+uint keptChildCount(uint keep_bits, uint3 factors)
+{
+    uint3 px = probeAxisPartition(factors.x);
+    uint3 py = probeAxisPartition(factors.y);
+    uint3 pz = probeAxisPartition(factors.z);
+    uint kept = 0u;
+    [unroll]
+    for (uint cx = 0u; cx < 3u; ++cx)
+        [unroll]
+        for (uint cy = 0u; cy < 3u; ++cy)
+            [unroll]
+            for (uint cz = 0u; cz < 3u; ++cz)
+                if (((keep_bits >> (cx * 9u + cy * 3u + cz)) & 1u) != 0u)
+                    kept += px[cx] * py[cy] * pz[cz];
+    return kept;
+}
+
+uint keptCellFlat(uint keep_bits, uint3 factors, uint r)
+{
+    uint3 px = probeAxisPartition(factors.x);
+    uint3 py = probeAxisPartition(factors.y);
+    uint3 pz = probeAxisPartition(factors.z);
+    uint line[9];
+    uint slab[3];
+    [unroll]
+    for (uint cx = 0u; cx < 3u; ++cx)
+    {
+        slab[cx] = 0u;
+        [unroll]
+        for (uint cy = 0u; cy < 3u; ++cy)
+        {
+            uint kept = 0u;
+            [unroll]
+            for (uint cz = 0u; cz < 3u; ++cz)
+                if (((keep_bits >> (cx * 9u + cy * 3u + cz)) & 1u) != 0u)
+                    kept += pz[cz];
+            line[cx * 3u + cy] = kept;
+            slab[cx] += kept * py[cy];
+        }
+    }
+    uint cx = 0u, ix = 0u;
+    while (cx < 2u && r >= px[cx] * slab[cx]) { r -= px[cx] * slab[cx]; ix += px[cx]; ++cx; }
+    uint sx = max(slab[cx], 1u);
+    ix += r / sx;
+    r %= sx;
+    uint cy = 0u, iy = 0u;
+    while (cy < 2u && r >= py[cy] * line[cx * 3u + cy]) { r -= py[cy] * line[cx * 3u + cy]; iy += py[cy]; ++cy; }
+    uint ly = max(line[cx * 3u + cy], 1u);
+    iy += r / ly;
+    r %= ly;
+    uint cz = 0u, iz = 0u;
+    while (cz < 2u)
+    {
+        uint width = (((keep_bits >> (cx * 9u + cy * 3u + cz)) & 1u) != 0u) ? pz[cz] : 0u;
+        if (r < width) break;
+        r -= width;
+        iz += pz[cz];
+        ++cz;
+    }
+    iz += r;
+    return (ix * factors.y + iy) * factors.z + iz;
+}
+
+static const uint ALL_PROBES_MASK = 0x7FFFFFFu;
+
+groupshared uint s_keep_bits;
+groupshared uint s_kept_total;
+
+void prepareParentProbes(uint i, uint lane, uint act,
+    RWStructuredBuffer<Gaussian3D> gaussians,
+    RWStructuredBuffer<uint> num_gaussians_counter,
+    StructuredBuffer<uint> split_factor_x,
+    StructuredBuffer<uint> split_factor_y,
+    StructuredBuffer<uint> split_factor_z,
+    StructuredBuffer<uint> probe_keep_bits)
+{
+    if (lane == 0u)
+    {
+        s_parent = gaussians[i];
+        s_factors = act == ACTION_CLONE ? uint3(1u) : uint3(
+            max(split_factor_x[i], 1u), max(split_factor_y[i], 1u), max(split_factor_z[i], 1u));
+        s_keep_bits = act == ACTION_CLONE ? ALL_PROBES_MASK : probe_keep_bits[i];
+        s_kept_total = act == ACTION_CLONE ? 1u : keptChildCount(s_keep_bits, s_factors);
+        uint growth = act == ACTION_CLONE ? 1u : (s_kept_total > 1u ? s_kept_total - 1u : 0u);
+        s_tail = 0u;
+        if (growth > 0u) InterlockedAdd(num_gaussians_counter[0], growth, s_tail);
+    }
+    GroupMemoryBarrierWithGroupSync();
+}
+
+[shader("compute")]
+[numthreads(32, 1, 1)]
+void splitAnisotropicProbes(
+    uint3 group_id: SV_GroupID,
+    uint3 gtid: SV_GroupThreadID,
+    RWStructuredBuffer<Gaussian3D> gaussians,
+    RWStructuredBuffer<AdamState> adam_state,
+    RWStructuredBuffer<uint> num_gaussians_counter,
+    StructuredBuffer<uint> action,
+    StructuredBuffer<uint> split_factor_x,
+    StructuredBuffer<uint> split_factor_y,
+    StructuredBuffer<uint> split_factor_z,
+    StructuredBuffer<uint> probe_keep_bits,
+    StructuredBuffer<uint> pre_count_buf,
+    StructuredBuffer<uint> selected_parents,
+    StructuredBuffer<uint> selected_count,
+    uniform float ks_scale_power,
+    uniform uint max_splats)
+{
+    uint selected = group_id.x + group_id.y * SPLIT_DISPATCH_WIDTH;
+    if (selected >= selected_count[0]) return;
+    uint i = selected_parents[selected];
+    if (i >= min(pre_count_buf[0], max_splats)) return;
+    uint lane = gtid.x;
+    uint act = action[i];
+    if (act != ACTION_SPLIT && act != ACTION_CLONE) return;
+    prepareParentProbes(i, lane, act, gaussians, num_gaussians_counter,
+                        split_factor_x, split_factor_y, split_factor_z, probe_keep_bits);
+    if (act == ACTION_CLONE)
+    {
+        if (lane == 0u && s_tail < max_splats)
+        {
+            gaussians[s_tail] = s_parent;
+            adam_state[s_tail] = (AdamState)0;
+        }
+        return;
+    }
+    if (s_kept_total == 0u) return;
+    uint count = s_kept_total == 1u ? 1u : survivingChildren(s_kept_total, max_splats);
+    if (lane >= count) return;
+    ChildGrid grid = prepareChildGrid(s_parent, s_factors, ks_scale_power);
+    for (uint ordinal = lane; ordinal < count; ordinal += SPLIT_GROUP_SIZE)
+    {
+        uint dst = ordinal == 0u ? i : s_tail + ordinal - 1u;
+        uint flat = keptCellFlat(s_keep_bits, s_factors, ordinal);
+        gaussians[dst] = gridChild(grid, flat);
+        adam_state[dst] = (AdamState)0;
+    }
+}
+
+[shader("compute")]
+[numthreads(32, 1, 1)]
+void splitAnisotropicSHProbes(
+    uint3 group_id: SV_GroupID,
+    uint3 gtid: SV_GroupThreadID,
+    RWStructuredBuffer<Gaussian3D> gaussians,
+    RWStructuredBuffer<AdamState> adam_state,
+    RWStructuredBuffer<uint> num_gaussians_counter,
+    StructuredBuffer<uint> action,
+    StructuredBuffer<uint> split_factor_x,
+    StructuredBuffer<uint> split_factor_y,
+    StructuredBuffer<uint> split_factor_z,
+    StructuredBuffer<uint> probe_keep_bits,
+    StructuredBuffer<uint> pre_count_buf,
+    StructuredBuffer<uint> selected_parents,
+    StructuredBuffer<uint> selected_count,
+    RWStructuredBuffer<uint> features_rest,
+    RWStructuredBuffer<uint> adam_rest,
+    uniform float ks_scale_power,
+    uniform uint rest_floats,
+    uniform uint max_splats)
+{
+    uint selected = group_id.x + group_id.y * SPLIT_DISPATCH_WIDTH;
+    if (selected >= selected_count[0]) return;
+    uint i = selected_parents[selected];
+    if (i >= min(pre_count_buf[0], max_splats)) return;
+    uint lane = gtid.x;
+    uint act = action[i];
+    if (act != ACTION_SPLIT && act != ACTION_CLONE) return;
+    prepareParentProbes(i, lane, act, gaussians, num_gaussians_counter,
+                        split_factor_x, split_factor_y, split_factor_z, probe_keep_bits);
+    if (act == ACTION_CLONE)
+    {
+        if (lane == 0u && s_tail < max_splats)
+        {
+            gaussians[s_tail] = s_parent;
+            adam_state[s_tail] = (AdamState)0;
+            shInheritRest(s_tail, i, rest_floats, max_splats, features_rest, adam_rest);
+        }
+        return;
+    }
+    if (s_kept_total == 0u) return;
+    uint count = s_kept_total == 1u ? 1u : survivingChildren(s_kept_total, max_splats);
+    if (lane >= count) return;
+    ChildGrid grid = prepareChildGrid(s_parent, s_factors, ks_scale_power);
+    for (uint ordinal = lane; ordinal < count; ordinal += SPLIT_GROUP_SIZE)
+    {
+        uint dst = ordinal == 0u ? i : s_tail + ordinal - 1u;
+        uint flat = keptCellFlat(s_keep_bits, s_factors, ordinal);
+        gaussians[dst] = gridChild(grid, flat);
+        adam_state[dst] = (AdamState)0;
+        if (ordinal == 0u)
+            shZeroRestAdam(dst, rest_floats, max_splats, adam_rest);
+        else
+            shInheritRest(dst, i, rest_floats, max_splats, features_rest, adam_rest);
+    }
+}

@@ -47,7 +47,15 @@ def test_budget_accounts_for_optional_structure_resources(gpu_device):
     sizes = dict(max_splats=7_000_000, width=16, height=16, max_sort_pairs=1024)
     simple = buffers.estimate_allocation_bytes(module, **sizes)
     structure = buffers.estimate_allocation_bytes(module, **sizes, structure_aware=True)
-    assert structure - simple == 7_000_000 * 60 + 4
+    assert structure - simple == 7_000_000 * 60 + 8
+
+
+def test_fused_ssim_budget_excludes_intermediate_maps(gpu_device):
+    module = _module_for_reflection(gpu_device)
+    sizes = dict(max_splats=16, width=113, height=77, max_sort_pairs=1024)
+    regular = buffers.estimate_allocation_bytes(module, **sizes, ssim_window=11)
+    fused = buffers.estimate_allocation_bytes(module, **sizes, ssim_window=3)
+    assert regular - fused == 3 * 16 * 113 * 77
 
 
 def test_only_training_camera_targets_are_uploaded(tmp_path, monkeypatch):

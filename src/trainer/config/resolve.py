@@ -12,6 +12,7 @@ from trainer.config.config import (
     AppearanceConfig,
     DensifyConfig,
     LossConfig,
+    OptimizerConfig,
     RasterConfig,
     RegularizationConfig,
     ScheduleConfig,
@@ -44,6 +45,7 @@ def shader_specialization(args: argparse.Namespace) -> ShaderSpecialization:
         splat_kernel=SplatKernel(args.splat_kernel),
         splat_profile_power=float(args.splat_profile_power),
         splat_profile_onset=float(args.splat_profile_onset),
+        track_opacity_moment_age=args.optimizer_prune_fraction > 0.0,
     )
 
 
@@ -65,6 +67,7 @@ class RunConfig:
     # Scale and rotation LR multipliers at the first and the last step.
     scale_rotation_lr_decay: tuple[float, float]
     ppisp: bool = False
+    optimizer: OptimizerConfig = OptimizerConfig()
 
     @classmethod
     def from_args(cls, args: argparse.Namespace, scene_extent: float) -> RunConfig:
@@ -82,10 +85,29 @@ class RunConfig:
                 mip_enabled=args.mip_splatting,
                 kernel_size=(args.mip_kernel_size if args.mip_splatting
                              else RasterConfig.kernel_size),
+                compact_box_mult=args.compact_box_mult,
+                compact_box_until=args.compact_box_until,
+                bin_emit_mode=args.bin_emit_mode,
+                fast_backward=bool(args.fast_backward),
+                coopmat_backward=bool(args.coopmat_backward),
+                fused_backward_adam=bool(args.fused_backward_adam),
+                fused_binning=bool(args.fused_binning),
+                fused_binning_depth_bits=int(args.fused_binning_depth_bits),
             ),
             loss=loss,
             regularization=RegularizationConfig(opacity_weight=args.opacity_reg,
                                                 scale_weight=args.scale_reg),
+            optimizer=OptimizerConfig(
+                beta1=float(args.adam_beta1),
+                beta2=float(args.adam_beta2),
+                eps=float(args.adam_eps),
+                opacity_entropy=float(args.opacity_entropy),
+                opacity_entropy_window=int(args.opacity_entropy_window),
+                opacity_entropy_stride=int(args.opacity_entropy_stride),
+                scale_reg_decoupled=float(args.scale_reg_decoupled),
+                sparse_adam=bool(args.sparse_adam),
+                ema_decay=float(args.ema_decay),
+            ),
             appearance=AppearanceConfig(sh_degree=args.sh_degree,
                                         band_interval=_sh_band_interval(args, schedule.optimization_steps)),
             stbn=_stbn(args),
@@ -108,6 +130,13 @@ class RunConfig:
                 opacity_cap=args.sad_opacity_cap,
                 dense_scale=args.grow_scale3d * scene_extent,
                 rank_split_families=args.preset in ("quality", "quality+"),
+                optimizer_prune_fraction=args.optimizer_prune_fraction,
+                probe_splitting=bool(args.probe_splitting),
+                probe_radius=float(args.probe_radius),
+                probe_split_ratio=float(args.probe_split_ratio),
+                probe_loss_ratio=float(args.probe_loss_ratio),
+                eta_high_threshold=float(args.sad_eta_high),
+                eta_low_threshold=float(args.sad_eta_low),
                 detailed_diagnostics=bool(args.densify_diag),
             ),
             base_lrs=base_lrs,
@@ -133,6 +162,7 @@ def _schedule(args: argparse.Namespace, mode: DensificationMode) -> ScheduleConf
         densify_mode=mode,
         sad_structure_every=args.sad_structure_every,
         sad_accum_every=args.sad_accum_every,
+        screen_grad_every=max(1, int(args.screen_grad_every)),
         preview_every=end_of_run_cadence(args.preview_every, args.iters),
         log_every=args.log_every,
         render_all_every=args.render_all_every,
@@ -147,6 +177,10 @@ def _schedule(args: argparse.Namespace, mode: DensificationMode) -> ScheduleConf
         prune_blend_from=int(args.prune_blend_from),
         render_all_on_preview=bool(args.evaluation),
         until_convergence=args.preset == "quality+",
+        res_downscales=tuple(float(s) for s in (args.res_downscales or ())),
+        res_downscale_until=tuple(int(u) for u in (args.res_downscale_until or ())),
+        batch_sizes=tuple(int(b) for b in (args.batch_sizes or (1,))),
+        batch_size_until=tuple(int(u) for u in (args.batch_size_until or ())),
     )
 
 
@@ -158,10 +192,12 @@ def _loss_and_lrs(args: argparse.Namespace,
               f"lambda_ssim={args.lambda_ssim}, scale_lr=0.01, rot_lr=0.002, "
               f"opacity_lr=0.05, sh0_lr=0.0025")
         return (LossConfig(alpha_weight=args.w_alpha, ssim_weight=args.lambda_ssim,
-                           l2_weight=args.sad_lambda_l2),
+                           l2_weight=args.sad_lambda_l2, ssim_window=args.ssim_window,
+                           ssim_window_until=args.ssim_window_until),
                 AdamLRs(scale=0.01, rot=0.002, opacity=0.05, color=0.0025))
     return (LossConfig(alpha_weight=args.w_alpha, ssim_weight=args.lambda_ssim,
-                       l2_weight=args.lambda_l2),
+                       l2_weight=args.lambda_l2, ssim_window=args.ssim_window,
+                       ssim_window_until=args.ssim_window_until),
             AdamLRs())
 
 

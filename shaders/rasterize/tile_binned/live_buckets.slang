@@ -86,3 +86,33 @@ void prepareBucketDispatchArgs(
     dispatch_args[1] = (groups - 1u) / LINEAR_DISPATCH_WIDTH + 1u;
     dispatch_args[2] = 1u;
 }
+
+// Fast backward uses 2 warps (64 threads) per workgroup for lower barrier tail stall & better occupancy.
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void prepareBucketDispatchArgsFast(
+    RWStructuredBuffer<uint> live_bucket_total,
+    RWStructuredBuffer<uint> dispatch_args,
+    uniform uint max_buckets)
+{
+    uint total = min(live_bucket_total[0], max_buckets);
+    uint groups = (total + 1u) / 2u;
+    if (groups == 0u) groups = 1u;
+    dispatch_args[0] = min(groups, LINEAR_DISPATCH_WIDTH);
+    dispatch_args[1] = (groups - 1u) / LINEAR_DISPATCH_WIDTH + 1u;
+    dispatch_args[2] = 1u;
+}
+
+// CoopMat backward uses 1 warp (32 threads) per workgroup (zero cross-warp barrier tail-stall).
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void prepareBucketDispatchArgsSingle(
+    RWStructuredBuffer<uint> live_bucket_total,
+    RWStructuredBuffer<uint> dispatch_args,
+    uniform uint max_buckets)
+{
+    uint groups = max(min(live_bucket_total[0], max_buckets), 1u);
+    dispatch_args[0] = min(groups, LINEAR_DISPATCH_WIDTH);
+    dispatch_args[1] = (groups - 1u) / LINEAR_DISPATCH_WIDTH + 1u;
+    dispatch_args[2] = 1u;
+}

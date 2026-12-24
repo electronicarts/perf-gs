@@ -174,6 +174,7 @@ void backwardRasterizePerSplat(
     // Densify-window sum of each splat's blend weight alpha * T; written only when track_blend_weight != 0.
     RWStructuredBuffer<fixed_t> blend_weight_accum,
     uniform uint track_blend_weight,
+    uniform float blend_weight_scale,
     // Screen-gradient tracking for densification (grad_2d_*_iter); off once densification ends.
     uniform uint track_screen_grad,
     // Visited pixel subset in [0, BACKWARD_PIXEL_STRIDE); the host rotates it per iteration.
@@ -465,7 +466,7 @@ void backwardRasterizePerSplat(
             {
                 // STBN visited visit_count of the tile's pixels; scale to all.
                 float coverage = float(TILE_AREA) / float(max(visit_count, 1u));
-                InterlockedAdd(blend_weight_accum[g_idx], toFixed(acc_weight * coverage));
+                InterlockedAdd(blend_weight_accum[g_idx], toFixed(acc_weight * coverage * blend_weight_scale));
             }
 
             // projection_backward.slang applies J^T once per gaussian to these tile sums.
@@ -525,6 +526,7 @@ void backwardRasterizePerBucket(
     RWStructuredBuffer<fixed_t> grad_2d_y_iter,
     RWStructuredBuffer<fixed_t> blend_weight_accum,
     uniform uint track_blend_weight,
+    uniform float blend_weight_scale,
     uniform uint track_screen_grad,
     uniform uint pixel_phase,
 #if STBN_ENABLED
@@ -631,11 +633,13 @@ void backwardRasterizePerBucket(
     Compositor comp;
     comp.hardness = extinction_hardness;
 
-    // The warp shares this 8x8 tile. Compute two gains per lane and reuse them for every visit.
+    // The warp shares this tile. Compute NUM_WARPS gains per lane and reuse them for every visit.
     uint2 origin = uint2(tile_origin_x, tile_origin_y);
     uint2 first = origin + uint2(lane % TILE_WIDTH, lane / TILE_WIDTH);
-    float2 gainPair = float2(camera[0].lensGain(first),
-                             camera[0].lensGain(first + uint2(0u, RASTER_BUCKET_SIZE / TILE_WIDTH)));
+    float gainRows[NUM_WARPS];
+    [unroll]
+    for (uint w = 0u; w < NUM_WARPS; ++w)
+        gainRows[w] = camera[0].lensGain(first + uint2(0u, w * (RASTER_BUCKET_SIZE / TILE_WIDTH)));
 
     // Visit slot k is pixel phase + k * STRIDE (or the k-th STBN sample) and checkpoint k. PIXELS_PER_STEP
     // slots per iteration: their loads and wave scans are independent, so they hide each other's latency.
@@ -695,8 +699,11 @@ void backwardRasterizePerBucket(
             C_total[j] = output_image[pixel[j]];
             uint2 local = pixel[j] - origin;
             uint index = local.y * TILE_WIDTH + local.x;
-            float gain = WaveReadLaneAt(index < RASTER_BUCKET_SIZE ? gainPair.x : gainPair.y,
-                                        bucketWaveLane(index % RASTER_BUCKET_SIZE));
+            float myGain = gainRows[0];
+            [unroll]
+            for (uint w = 1u; w < NUM_WARPS; ++w)
+                if (index >= w * RASTER_BUCKET_SIZE) myGain = gainRows[w];
+            float gain = WaveReadLaneAt(myGain, bucketWaveLane(index % RASTER_BUCKET_SIZE));
             dLdC4[j].rgb *= gain;
             C_total[j].rgb /= gain;  // Checkpoints and splat colors are in scene space.
             dLdC_c[j] = dot(dLdC4[j].rgb, c_i);
@@ -797,7 +804,7 @@ void backwardRasterizePerBucket(
         if (track_blend_weight != 0u)
         {
             float coverage = float(TILE_AREA) / float(max(visit_count, 1u));
-            InterlockedAdd(blend_weight_accum[g_idx], toFixed(acc_weight * coverage));
+            InterlockedAdd(blend_weight_accum[g_idx], toFixed(acc_weight * coverage * blend_weight_scale));
         }
         InterlockedAdd(grad_mean2d_x[g_idx], toFixed(acc_mean2d.x));
         InterlockedAdd(grad_mean2d_y[g_idx], toFixed(acc_mean2d.y));

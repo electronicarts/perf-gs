@@ -268,7 +268,7 @@ def test_a_cached_table_of_the_wrong_density_is_rejected(tmp_path) -> None:
     loaded = stbn.load_or_build(spec25, tmp_path)
 
     _slots, _compact, counts = stbn.unpack_table(loaded, spec25)
-    assert int(counts.min()) == int(counts.max()) == 16
+    assert int(counts.min()) == int(counts.max()) == TILE_AREA // 4
     assert np.array_equal(loaded, stbn.build_table(spec25))
 
 

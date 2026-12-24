@@ -23,10 +23,10 @@ struct SplatTiles
     uint2 tile_max;
 
     // False when the splat never reaches the 1/255 floor or its box misses the frame.
-    static bool make(BlendData splat, float2 frame_dim, out SplatTiles st)
+    static bool make(BlendData splat, float2 frame_dim, float compact_box_mult, out SplatTiles st)
     {
         st.mean_2d = splat.mean;
-        float cutoff_q = splatCutoffQ(splat.amplitude, splat.opacity);
+        float cutoff_q = splatCutoffQ(splat.amplitude, splat.opacity) * compact_box_mult;
         if (!snugBox(splat.mean, splat.conic, cutoff_q, st.bbox_min, st.bbox_max))
             return false;
         st.bbox_min = max(st.bbox_min, float2(0.0));
@@ -43,6 +43,17 @@ struct SplatTiles
             return false;
         computeExtremumOffsets(st.e, st.x_d_args, st.y_d_args);
         return true;
+    }
+
+    bool row_major() { return accuTileIterateRows(tile_min, tile_max); }
+
+    bool span(bool rows, uint strip, out uint lo, out uint hi)
+    {
+        if (rows)
+            return accuTileRowTiles(e, mean_2d, bbox_min, bbox_max, y_d_args,
+                                    strip, tile_min.x, tile_max.x, lo, hi);
+        return accuTileColTiles(e, mean_2d, bbox_min, bbox_max, x_d_args,
+                                strip, tile_min.y, tile_max.y, lo, hi);
     }
 
     // Walks the crossed tiles strip by strip along the shorter axis and returns how many there are,

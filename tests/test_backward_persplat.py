@@ -57,6 +57,7 @@ def test_large_live_bucket_dispatch(gpu_device) -> None:
     import slangpy as spy
 
     from trainer.backend.compute.device import SHADERS_DIR
+    from trainer.backend.compute.execution import RASTER_BUCKET_SIZE, TILE_AREA
 
     device = gpu_device
     program = device.load_program(str(SHADERS_DIR / "rasterize/tile_binned/live_buckets.slang"),
@@ -64,7 +65,9 @@ def test_large_live_bucket_dispatch(gpu_device) -> None:
     kernel = device.create_compute_kernel(program)
     total = spy.NDBuffer(device=device, dtype="uint", shape=(1,))
     args = spy.NDBuffer(device=device, dtype="uint", shape=(3,))
-    for count, expected in ((0, [1, 1, 1]), (131070, [65535, 1, 1]), (131071, [65535, 2, 1])):
+    warps = TILE_AREA // RASTER_BUCKET_SIZE
+    boundary = 65535 * warps
+    for count, expected in ((0, [1, 1, 1]), (boundary, [65535, 1, 1]), (boundary + 1, [65535, 2, 1])):
         total.copy_from_numpy(np.array([count], dtype=np.uint32))
         kernel.dispatch(thread_count=[1, 1, 1], live_bucket_total=total.storage,
                         dispatch_args=args.storage, max_buckets=count)

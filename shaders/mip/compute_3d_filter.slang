@@ -3,9 +3,10 @@
 #include "../common/types.slang"
 #include "../primitives/gaussian/project.slang"
 
-// One group of THREADS_PER_SPLAT lanes per gaussian, each striding over cameras for a min
-// view-space depth; this cuts per-splat latency when few live gaussians under-occupy the device.
-static const uint THREADS_PER_SPLAT = 32;
+// One thread per gaussian, cooperatively staging camera chunks into groupshared memory.
+// Eliminates redundant global CameraData loads (128x fewer per chunk) and per-splat reductions.
+static const uint MIP_GROUP_SIZE = 128u;
+static const uint MIP_CAM_TILE = 64u;
 static const uint MIP_DISPATCH_WIDTH = 65535u;
 
 [shader("compute")]
@@ -20,7 +21,7 @@ void prepareMipFilterArgs(
     uint old_count = previous_count[0];
     previous_count[0] = count;
     previous_count[1] = max(old_count, count);
-    uint groups = max(count, 1u);
+    uint groups = max((count + MIP_GROUP_SIZE - 1u) / MIP_GROUP_SIZE, 1u);
     dispatch_args[0] = min(groups, MIP_DISPATCH_WIDTH);
     dispatch_args[1] = (groups + MIP_DISPATCH_WIDTH - 1u) / MIP_DISPATCH_WIDTH;
     dispatch_args[2] = 1u;
@@ -44,11 +45,10 @@ void clearMipFilterTail(
     if (i < previous_count[1]) filter_3D[i] = 0.0;
 }
 
-groupshared float s_min_z[THREADS_PER_SPLAT];
-groupshared uint  s_any[THREADS_PER_SPLAT];   // bool as uint for the OR reduction
+groupshared CameraData s_cams[MIP_CAM_TILE];
 
 [shader("compute")]
-[numthreads(THREADS_PER_SPLAT, 1, 1)]
+[numthreads(MIP_GROUP_SIZE, 1, 1)]
 void computeMip3DFilter(
     uint3 group_id: SV_GroupID,
     uint3 gtid: SV_GroupThreadID,
@@ -60,67 +60,51 @@ void computeMip3DFilter(
     uniform float filter_coef,               // sqrt(0.2) / max_focal
     uniform uint max_splats)
 {
-    uint gid = group_id.x + group_id.y * MIP_DISPATCH_WIDTH;
-    uint lane = gtid.x;               // 0 .. THREADS_PER_SPLAT-1
-    if (gid >= max_splats) return;
-
-    // Group-uniform early-outs (gid is per group) never split the group before a barrier;
-    // clearMipFilterTail zeroes the dead tail.
-    if (gid >= num_gaussians_counter[0]) return;
-
-    float3 mean = gaussians[gid].mean;
+    uint lane = gtid.x;
+    uint group_linear = group_id.x + group_id.y * MIP_DISPATCH_WIDTH;
+    uint gid = group_linear * MIP_GROUP_SIZE + lane;
+    uint live = min(num_gaussians_counter[0], max_splats);
+    bool active = (gid < live);
+    float3 mean = active ? gaussians[gid].mean : float3(0.0);
 
     float min_z = 1e30;
     bool any_valid = false;
 
-    // Strided so consecutive lanes touch consecutive cameras (coalesced reads).
-    for (uint c = lane; c < num_cameras; c += THREADS_PER_SPLAT)
+    for (uint base = 0u; base < num_cameras; base += MIP_CAM_TILE)
     {
-        CameraData cam = cameras[c];
-
-        float3 vs;
-        float2 px;
-        float clip_w;
-        projectMeanToPixel(mean, cam.view_matrix, cam.proj_matrix, cam.image_size, vs, px, clip_w);
-        float z = vs.z;
-        if (z <= 0.2)
-            continue;
-
-        // In-screen test with Mip-Splatting's 1.15x margin.
-        float W = cam.image_size.x;
-        float H = cam.image_size.y;
-        bool in_screen =
-            px.x >= -0.15 * W && px.x <= 1.15 * W &&
-            px.y >= -0.15 * H && px.y <= 1.15 * H;
-        if (!in_screen)
-            continue;
-
-        min_z = min(min_z, z);
-        any_valid = true;
-    }
-
-    // The group usually fits in one wave; narrower waves merge their results after one barrier.
-    float group_min = WaveActiveMin(min_z);
-    bool group_any = WaveActiveAnyTrue(any_valid);
-    uint wave_size = WaveGetLaneCount();
-    if (wave_size < THREADS_PER_SPLAT)
-    {
-        s_min_z[lane] = group_min;
-        s_any[lane] = group_any ? 1u : 0u;
+        uint tile_n = min(MIP_CAM_TILE, num_cameras - base);
+        if (lane < tile_n)
+            s_cams[lane] = cameras[base + lane];
         GroupMemoryBarrierWithGroupSync();
-        if (lane == 0u)
+
+        if (active)
         {
-            for (uint other = wave_size; other < THREADS_PER_SPLAT; other += wave_size)
+            for (uint i = 0u; i < tile_n; ++i)
             {
-                group_min = min(group_min, s_min_z[other]);
-                group_any = group_any || (s_any[other] != 0u);
+                CameraData cam = s_cams[i];
+                float3 vs;
+                float2 px;
+                float clip_w;
+                projectMeanToPixel(mean, cam.view_matrix, cam.proj_matrix, cam.image_size, vs, px, clip_w);
+                float z = vs.z;
+                if (z <= 0.2)
+                    continue;
+                float W = cam.image_size.x;
+                float H = cam.image_size.y;
+                if (px.x >= -0.15 * W && px.x <= 1.15 * W &&
+                    px.y >= -0.15 * H && px.y <= 1.15 * H)
+                {
+                    min_z = min(min_z, z);
+                    any_valid = true;
+                }
             }
         }
+        GroupMemoryBarrierWithGroupSync();
     }
 
-    if (lane == 0)
+    if (active)
     {
         // A gaussian seen by no view needs no low-pass (and is a prune candidate).
-        filter_3D[gid] = group_any ? (group_min * filter_coef) : 0.0;
+        filter_3D[gid] = any_valid ? (min_z * filter_coef) : 0.0;
     }
 }

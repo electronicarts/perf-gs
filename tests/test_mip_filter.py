@@ -93,7 +93,7 @@ def test_filter_indirect_live_count_and_dead_tail(gpu_device) -> None:
     assert np.all(f[:live] > 0), "second dispatch row was not computed"
     assert np.all(f[live:] == 0), "dead slots were not cleared"
     np.testing.assert_array_equal(resources.dispatch_args.to_numpy()[:3],
-                                  np.array([65535, 2, 1], np.uint32))
+                                  np.array([(live + 127) // 128, 1, 1], np.uint32))
 
     primitive.active_count.copy_from_numpy(np.zeros(1, np.uint32))
     mip_filter.compute()

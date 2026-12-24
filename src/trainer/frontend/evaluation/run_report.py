@@ -288,6 +288,7 @@ def build_report(
     render: dict,
     loop_timing: dict,
     process_started_at: float,
+    setup_wall_s: float | None = None,
 ) -> dict:
     """Assemble the full record. Pure aggregation - no GPU work."""
     wall = float(getattr(result, "wall_time_seconds", 0.0) or 0.0)
@@ -310,6 +311,7 @@ def build_report(
         "timing": {
             # Frozen at the last iteration with the GPU drained (same as test_psnr.json's).
             "train_wall_s": wall,
+            "setup_wall_s": setup_wall_s,
             # The number sparse-vs-dense speed claims must use.
             "train_active_s": active,
             # In-window observation cost: the only part subtracted from train_wall_s.

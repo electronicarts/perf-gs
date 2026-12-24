@@ -17,7 +17,10 @@ forward pass with cluster_cull enabled:
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
+import pytest
 
 from _pipeline_testkit import TestPipeline
 from trainer.backend.memory.buffers import CLUSTER_SIZE
@@ -79,6 +82,67 @@ def test_cluster_cull_kills_offscreen_cluster(gpu_device) -> None:
     assert int(in_counts.sum()) > 0, (
         "in-frustum cluster produced zero tiles — cluster_cull may have "
         "over-culled or the scene is degenerate")
+
+
+def test_compact_binning_is_training_only(gpu_device) -> None:
+    pipeline = TestPipeline(
+        device=gpu_device, width=128, height=96, max_splats=16,
+        raster_config=RasterConfig(compact_box_mult=0.25, compact_box_until=1),
+    )
+    pipeline.set_primitive_from_numpy(
+        means=np.array([[0, 0, 3], [0.2, 0.1, 4]], dtype=np.float32),
+        log_scales=np.log(np.full((2, 3), 0.6, dtype=np.float32)),
+        rot_quats=np.tile(np.array([1, 0, 0, 0], dtype=np.float32), (2, 1)),
+        opacities=np.array([0.8, 0.6], dtype=np.float32),
+        color_logits=np.zeros((2, 3), dtype=np.float32),
+    )
+    camera = simple_camera(width=128, height=96, eye=(0, 0, 0), target=(0, 0, 1))
+    pipeline.render(camera)
+    full_tiles, _, _, _ = pipeline.read_bin_debug()
+    full = pipeline.read_output_image()
+
+    with pipeline.commands.recording("compact_test"):
+        pipeline.record_forward(camera, pipeline._current_render_state())
+    pipeline.device.wait_for_idle()
+    compact_tiles, _, _, _ = pipeline.read_bin_debug()
+    counts = pipeline.buffers.raster.tile_count_per_gaussian.to_numpy().reshape(-1)
+    assert 0 < compact_tiles.sum() < full_tiles.sum()
+    assert compact_tiles.sum() == counts.sum()
+
+    pipeline.render(camera)
+    np.testing.assert_array_equal(pipeline.read_output_image(), full)
+    pipeline.optimizer.step_count = 1
+    with pipeline.commands.recording("full_test"):
+        pipeline.record_forward(camera, pipeline._current_render_state())
+    pipeline.device.wait_for_idle()
+    np.testing.assert_array_equal(pipeline.read_output_image(), full)
+
+
+@pytest.mark.parametrize("pair_capacity", [65536, 200])
+def test_splat_emission_matches_pair_emission(gpu_device, pair_capacity):
+    p = TestPipeline(device=gpu_device, width=113, height=77, max_splats=64,
+                     max_sort_pairs=pair_capacity)
+    rng = np.random.default_rng(42)
+    means = rng.uniform(-0.9, 0.9, size=(48, 3)).astype(np.float32)
+    means[:, 2] += 3.0
+    p.set_primitive_from_numpy(
+        means=means, log_scales=np.log(rng.uniform(0.06, 0.8, (48, 3)).astype(np.float32)),
+        rot_quats=np.tile(np.array([1, 0, 0, 0], np.float32), (48, 1)),
+        opacities=rng.uniform(0.3, 0.9, 48).astype(np.float32),
+        color_logits=rng.uniform(-1, 1, (48, 3)).astype(np.float32),
+    )
+    camera = simple_camera(width=113, height=77, eye=(0, 0, 0), target=(0, 0, 1))
+    p.render(camera)
+    tiles, _, _, _ = p.read_bin_debug()
+    count = int(tiles.sum())
+    ids = p.rasterizer.sorted_values.to_numpy().reshape(-1)[:count].copy()
+    image = p.read_output_image()
+    p.rasterizer.config = replace(p.rasterizer.config, bin_emit_mode="splat")
+    p.render(camera)
+    test_tiles, _, _, _ = p.read_bin_debug()
+    np.testing.assert_array_equal(test_tiles, tiles)
+    np.testing.assert_array_equal(p.rasterizer.sorted_values.to_numpy().reshape(-1)[:count], ids)
+    np.testing.assert_array_equal(p.read_output_image(), image)
 
 
 def test_cluster_cull_off_is_noop(gpu_device) -> None:

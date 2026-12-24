@@ -25,7 +25,7 @@ STAGE_MAP: dict[str, tuple[str, ...]] = {
     "backward_projection_sh": ("projection_backward", "sh_backward"),
     "optimizer_update": ("adam", "regularization"),
     # Densification bookkeeping that runs inside the step (gradient/eta accum).
-    "densify_accum": ("structure_accum", "accumulate_iter"),
+    "densify_accum": ("structure_tensor", "structure_accum", "accumulate_iter"),
 }
 
 # Containers for other markers: reported, never summed into a stage.
@@ -33,7 +33,7 @@ PARENT_MARKERS = ("forward", "backward")
 
 # Markers nested inside one a stage already counts; summing them would double count.
 CHILD_MARKERS = ("live_bucket_compaction", "adam_main", "adam_rest",
-                 "ssim_maps", "ssim_grad", "l1_l2_loss")
+                 "ssim_maps", "ssim_grad", "ssim_grad3", "l1_l2_loss")
 
 
 def _is_child(marker: str) -> bool:

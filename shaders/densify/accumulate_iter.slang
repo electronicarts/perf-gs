@@ -18,6 +18,7 @@ void accumulateIter(
     // Cluster-cull mask: seeded all-ones when disabled.
     StructuredBuffer<uint> cluster_visible,
     uniform float2 frame_dim,
+    uniform float pixel_scale,
     uniform uint max_splats)
 {
     uint i = dtid.x;
@@ -36,7 +37,7 @@ void accumulateIter(
     float fy = fromFixed(iy) * (frame_dim.y * 0.5);
     float m = sqrt(fx * fx + fy * fy);
 
-    InterlockedAdd(grad_mean_2d_mag_accum[i], toFixed(m));
+    InterlockedAdd(grad_mean_2d_mag_accum[i], toFixed(m * pixel_scale));
     InterlockedAdd(visibility_count_accum[i], 1u);
 
     grad_2d_x_iter[i] = fixed_t(0);

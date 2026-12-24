@@ -68,6 +68,43 @@ void mortonEncode(
     values[i]  = i;
 }
 
+uint _spread10(uint v)
+{
+    uint x = v & 0x3FFu;
+    x = (x | (x << 16)) & 0x030000FFu;
+    x = (x | (x <<  8)) & 0x0300F00Fu;
+    x = (x | (x <<  4)) & 0x030C30C3u;
+    x = (x | (x <<  2)) & 0x09249249u;
+    return x;
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void mortonEncode30(
+    uint3 dtid: SV_DispatchThreadID,
+    StructuredBuffer<Gaussian3D> gaussians,
+    StructuredBuffer<uint>       count_buf,
+    RWStructuredBuffer<uint>     keys_lo,
+    RWStructuredBuffer<uint>     values,
+    uniform float3 world_min,
+    uniform float3 inv_extent,
+    uniform uint   max_splats)
+{
+    uint i = dtid.x;
+    if (i >= max_splats) return;
+    uint n = count_buf[0];
+    if (i >= n)
+    {
+        keys_lo[i] = 0x3FFFFFFFu;
+        values[i] = i;
+        return;
+    }
+    float3 t = saturate((gaussians[i].mean - world_min) * inv_extent);
+    uint3 q = uint3(t * 1023.0);
+    keys_lo[i] = _spread10(q.x) | (_spread10(q.y) << 1) | (_spread10(q.z) << 2);
+    values[i] = i;
+}
+
 // Single-output variants for the shared scratch arena, one resource at a time: out[i] = in[sorted_values[i]].
 [shader("compute")]
 [numthreads(256, 1, 1)]
@@ -176,4 +213,20 @@ void mortonScatterAdamRestPlanes(
     for (uint plane = 0u; plane < plane_count; ++plane)
         adam_rest_out[plane * max_splats + i] =
             adam_rest_in[(first_plane + plane) * max_splats + src];
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void mortonScatterProbeSlot(
+    uint3 dtid: SV_DispatchThreadID,
+    StructuredBuffer<uint> probe_slot_in,
+    StructuredBuffer<uint> sorted_values,
+    StructuredBuffer<uint> count_buf,
+    RWStructuredBuffer<uint> probe_slot_out,
+    uniform uint max_splats)
+{
+    uint i = dtid.x;
+    if (i >= max_splats) return;
+    if (i >= count_buf[0]) return;
+    probe_slot_out[i] = probe_slot_in[sorted_values[i]];
 }

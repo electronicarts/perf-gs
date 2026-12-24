@@ -142,6 +142,19 @@ class LearningRateSchedule:
                         color=rates.color * color_decay * appearance, sh_rest=rates.sh_rest * color_decay * appearance)
         return rates, replace(loss, l2_weight=loss.l2_weight * (1 + 1.5 * weight))
 
+    def instantgs_rates(self, step: int, rates: AdamLRs, extent: float) -> AdamLRs:
+        """InstantGS log-linear LR schedule (one-based step)."""
+        s = max(0, step - 1)
+        return replace(
+            rates,
+            mean=_log_lerp(0.00016 * extent, 0.000005 * extent, s, self._iterations),
+            scale=_log_lerp(0.04, 0.01, s, self._iterations),
+            rot=_log_lerp(0.004, 0.002, s, self._iterations),
+            opacity=0.05,
+            color=0.0025,
+            sh_rest=0.00065,
+        )
+
 
 class ConvergenceMonitor:
     """Check a fixed training-camera panel after population and SH capacity have settled."""

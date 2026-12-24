@@ -35,6 +35,7 @@ class Densifier(ComputePass):
         "scatter_compact_features": (_COMPACT, "scatterCompactFeatures"),
         "scatter_compact_adam_rest": (_COMPACT, "scatterCompactAdamRestPlanes"),
         "scatter_compact_eta_only": (_COMPACT, "scatterCompactEtaOnly"),
+        "scatter_compact_probe_slot": (_COMPACT, "scatterCompactProbeSlot"),
     }
 
     def __init__(
@@ -52,12 +53,14 @@ class Densifier(ComputePass):
         width: int,
         height: int,
         capacity: int,
+        structure=None,
     ) -> None:
         super().__init__(commands, kernels)
         self._primitive = primitive
         self._adam = adam
         self._resources = resources
         self._eta = eta
+        self._structure = structure
         self._sh = sh
         self._scan = scan
         self._arena = arena
@@ -137,6 +140,16 @@ class Densifier(ComputePass):
                 pre_count_buf=r.pre_count.storage,
                 **self._eta.scatter_kwargs(),
                 max_splats=capacity)
+            if self._structure is not None and self._structure.probe_slot is not None:
+                self._dispatch(k.scatter_compact_probe_slot, "scatter_compact_probe_slot",
+                    thread_count=[capacity, 1, 1],
+                    valid_mask=r.valid_mask.storage,
+                    scan=scan_offsets.storage,
+                    action=r.actions.storage,
+                    pre_count_buf=r.pre_count.storage,
+                    probe_slot_in=self._structure.probe_slot.storage,
+                    probe_slot_out=self._structure.probe_slot_scratch.storage,
+                    max_splats=capacity)
 
         if self._sh is not None:
             self._dispatch(k.scatter_compact_features, "scatter_compact_features",
@@ -158,3 +171,5 @@ class Densifier(ComputePass):
             assert self._eta is not None
             # Eta keeps a dedicated scratch and swaps once the submit succeeded.
             self._commands.after_submit(self._eta.swap)
+            if self._structure is not None and self._structure.probe_slot is not None:
+                self._commands.after_submit(self._structure.swap_probe_slots)

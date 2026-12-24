@@ -27,7 +27,7 @@ class Regularizer(ComputePass):
         self.config = config
         self._capacity = capacity
 
-    def record(self) -> None:
+    def record(self, *, scale: float = 1.0) -> None:
         config = self.config
         if config.opacity_weight <= 0 and config.scale_weight <= 0:
             return
@@ -41,5 +41,5 @@ class Regularizer(ComputePass):
             grad_log_scale_y=grads["log_scale_y"].storage,
             grad_log_scale_z=grads["log_scale_z"].storage,
             cluster_visible=self._cluster_visible.storage,
-            w_opacity=config.opacity_weight,
-            w_scale=config.scale_weight)
+            w_opacity=config.opacity_weight * scale,
+            w_scale=config.scale_weight * scale)

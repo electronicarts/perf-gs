@@ -35,8 +35,10 @@ class TargetImages:
         self.width = width
         self.height = height
         self.active: spy.Texture = owned
+        self._active_dst: spy.Texture = owned
         self._pending: np.ndarray | None = None
         self._structure: spy.Texture | None = None
+        self._stage_structures: dict[tuple[int, int], spy.Texture] = {}
 
     def set_image(self, rgb: np.ndarray) -> None:
         """Upload ``(H, W, 3)`` sRGB into the owned target and make it active."""
@@ -70,35 +72,49 @@ class TargetImages:
         """A new target texture from ``(H, W, 3)`` RGB or ``(H, W, 4)`` RGBA."""
         return self.upload(self.pack(image))
 
-    def select(self, target: spy.Texture | np.ndarray) -> None:
+    def select(self, target: spy.Texture | np.ndarray, *,
+               destination: spy.Texture | None = None) -> None:
         """Bind a pre-uploaded texture, or stream a packed image with the next loss."""
         if isinstance(target, np.ndarray):
             self._pending = target
-            self.active = self._owned
+            self._active_dst = self._owned if destination is None else destination
+            self.active = self._active_dst
         else:
             self._pending = None
+            self._active_dst = self._owned
             self.active = target
 
     def flush(self) -> None:
         """Upload a streamed target into the owned texture (inside the active batch)."""
         if self._pending is not None:
-            self._commands.upload_texture(self._owned, self._pending)
+            self._commands.upload_texture(self._active_dst, self._pending)
             self._pending = None
 
     def structure_texture(self, builder) -> spy.Texture:
         """Structure field of the streamed active target, derived on the GPU by
         ``builder.record(source, destination)``."""
-        if self._structure is None:
-            self._structure = self._device.create_texture(
-                type=spy.TextureType.texture_2d, format=spy.Format.rgba16_float,
-                width=self.width, height=self.height, usage=_TEXTURE_USAGE,
-                label="structure_tensor_streamed")
+        key = (builder.width, builder.height)
+        if key == (self.width, self.height):
+            if self._structure is None:
+                self._structure = self._device.create_texture(
+                    type=spy.TextureType.texture_2d, format=spy.Format.rgba16_float,
+                    width=self.width, height=self.height, usage=_TEXTURE_USAGE,
+                    label="structure_tensor_streamed")
+            dst = self._structure
+        else:
+            dst = self._stage_structures.get(key)
+            if dst is None:
+                dst = self._device.create_texture(
+                    type=spy.TextureType.texture_2d, format=spy.Format.rgba16_float,
+                    width=builder.width, height=builder.height, usage=_TEXTURE_USAGE,
+                    label=f"structure_tensor_streamed_{builder.width}x{builder.height}")
+                self._stage_structures[key] = dst
         if builder.commands is self._commands:
-            builder.record(self.active, self._structure)
+            builder.record(self.active, dst)
         else:
             with builder.commands.attached(self._commands.batch):
-                builder.record(self.active, self._structure)
-        return self._structure
+                builder.record(self.active, dst)
+        return dst
 
     def _with_alpha(self, rgb: np.ndarray) -> np.ndarray:
         return np.concatenate([rgb, np.ones((self.height, self.width, 1), rgb.dtype)], axis=-1)

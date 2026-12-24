@@ -28,3 +28,4 @@ class LearningRateRecipe(str, Enum):
     DEFAULT = "default"
     QUALITY = "quality"
     SHORT = "short"
+    INSTANTGS = "instantgs"

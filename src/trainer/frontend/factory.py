@@ -33,6 +33,8 @@ def shader_defines(spec: ShaderSpecialization) -> dict[str, str] | None:
         defines["STBN_MAX_TILE_PIXELS"] = f"{pixels_per_tile(spec.stbn_staged_fraction)}u"
     if spec.adam_bf16:
         defines["ADAM_MOMENTS_BF16"] = "1"
+    if spec.track_opacity_moment_age:
+        defines["TRACK_OPACITY_MOMENT_AGE"] = "1"
     if spec.splat_kernel is not SplatKernel.GAUSSIAN:
         defines["SPLAT_KERNEL"] = str(list(SplatKernel).index(spec.splat_kernel))
     if spec.splat_profile_power != 1.0:
@@ -86,9 +88,12 @@ class SlangSessions:
 def create_pipeline(*, device: spy.Device, gpu_lock: Any, scene: SceneContext,
                     max_splats: int, config: RunConfig, max_sort_pairs: int | None = None,
                     initial_state: dict | None = None,
-                    slang_session: spy.SlangSession | None = None) -> TrainingPipeline:
+                    slang_session: spy.SlangSession | None = None,
+                    batch_grad_accum: bool | None = None) -> TrainingPipeline:
     ensure_for_config(config.stbn)
     capacity_override = {} if max_sort_pairs is None else {"max_sort_pairs": max_sort_pairs}
+    use_batch = (max(config.schedule.batch_sizes) > 1
+                 if batch_grad_accum is None else bool(batch_grad_accum))
     return TrainingPipeline(
         device=device,
         width=scene.width,
@@ -98,11 +103,14 @@ def create_pipeline(*, device: spy.Device, gpu_lock: Any, scene: SceneContext,
         raster_config=config.raster,
         loss_config=config.loss,
         regularization_config=config.regularization,
+        optimizer_config=config.optimizer,
+        structure_config=config.structure,
         appearance_config=config.appearance,
         stbn_config=config.stbn,
         ppisp_views=scene.train_indices if config.ppisp else (),
         initial_state=initial_state,
         densify_mode=config.densify_mode,
         slang_session=slang_session,
+        batch_grad_accum=use_batch,
         **capacity_override,
     )

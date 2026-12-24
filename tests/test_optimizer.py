@@ -119,7 +119,10 @@ def test_adam_step_matches_reference(gpu_device) -> None:
         cluster_visible=p.buffers.raster.cluster_visible.storage,
         cfg={"lr_mean": lr["mean"], "lr_scale": lr["scale"], "lr_rot": lr["rot"],
              "lr_opacity": lr["opacity"], "lr_color": lr["color"],
-             "bias_correction1": bc1, "bias_correction2": bc2},
+             "bias_correction1": bc1, "bias_correction2": bc2,
+             "beta1": BETA1, "beta2": BETA2, "eps": EPS,
+             "w_opacity_entropy": 0.0, "w_scale_decoupled": 0.0,
+             "step": 5},
         pixels_per_step=pixels_per_step,
     )
     device.wait_for_idle()

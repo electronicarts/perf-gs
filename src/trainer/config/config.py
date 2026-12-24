@@ -21,6 +21,15 @@ class RasterConfig:
     cluster_cull: bool = True
     mip_enabled: bool = False
     kernel_size: float = 0.3
+    # Training-only multiplier on the squared binning radius. Evaluation uses the full ellipse.
+    compact_box_mult: float = 1.0
+    compact_box_until: int = 0
+    bin_emit_mode: str = "pair"
+    fast_backward: bool = False
+    coopmat_backward: bool = False
+    fused_backward_adam: bool = False
+    fused_binning: bool = False
+    fused_binning_depth_bits: int = 12
 
 
 @dataclass(frozen=True)
@@ -57,6 +66,12 @@ class LossConfig:
     alpha_weight: float = 0.0
     ssim_weight: float = 0.2
     l2_weight: float = 0.0
+    ssim_window: int = 11
+    ssim_window_until: int = 0
+
+    @property
+    def needs_ssim_maps(self) -> bool:
+        return self.ssim_window == 11 or self.ssim_window_until > 0
 
 
 @dataclass(frozen=True)
@@ -64,6 +79,20 @@ class RegularizationConfig:
     """Per-primitive opacity/scale regularization weights."""
     opacity_weight: float = 0.0
     scale_weight: float = 0.0
+
+
+@dataclass(frozen=True)
+class OptimizerConfig:
+    """Adam hyperparameters and decoupled opacity/scale penalties."""
+    beta1: float = 0.9
+    beta2: float = 0.999
+    eps: float = 1e-8
+    opacity_entropy: float = 0.0
+    opacity_entropy_window: int = 100
+    opacity_entropy_stride: int = 2
+    scale_reg_decoupled: float = 0.0
+    sparse_adam: bool = False
+    ema_decay: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -126,6 +155,8 @@ class IterationContextualVariables:
     densification_variables: DensificationProperties | None = None
     contextual_stbn: StbnVariables | None = None
     ppisp_view_index: int | None = None
+    opacity_entropy_weight: float = 0.0
+    scale_reg_decoupled: float = 0.0
 
 
 @dataclass
@@ -154,6 +185,7 @@ class ShaderSpecialization:
     splat_kernel: SplatKernel = SplatKernel.GAUSSIAN
     splat_profile_power: float = 1.0
     splat_profile_onset: float = 0.0
+    track_opacity_moment_age: bool = False
 
 
 @dataclass(frozen=True)
@@ -168,6 +200,7 @@ class ScheduleConfig:
     densify_mode: DensificationMode
     sad_structure_every: int
     sad_accum_every: int
+    screen_grad_every: int
     preview_every: int
     log_every: int
     render_all_every: int
@@ -186,6 +219,10 @@ class ScheduleConfig:
     # Previews also render every camera; --no-evaluation vetoes that.
     render_all_on_preview: bool = True
     until_convergence: bool = False
+    res_downscales: tuple[float, ...] = ()
+    res_downscale_until: tuple[int, ...] = ()
+    batch_sizes: tuple[int, ...] = (1,)
+    batch_size_until: tuple[int, ...] = ()
 
     @property
     def optimization_steps(self) -> int:
@@ -230,3 +267,10 @@ class StructureConfig:
     dense_scale: float = 0.0
     detailed_diagnostics: bool = False  # full eta readback only when requested
     rank_split_families: bool = False  # allocate scarce slots by screen gradient per child
+    optimizer_prune_fraction: float = 0.0
+    probe_splitting: bool = False
+    probe_radius: float = 1.0
+    probe_split_ratio: float = 0.6
+    probe_loss_ratio: float = 0.7
+    eta_high_threshold: float = 1.0
+    eta_low_threshold: float = 0.1

@@ -22,6 +22,7 @@ void binEmit(
     StructuredBuffer<uint> pair_total,             // [1] the scan's total
     RWStructuredBuffer<uint> tile_keys,
     RWStructuredBuffer<uint> values,
+    uniform float compact_box_mult,
     // Sort-pair capacity; pairs past it are dropped (the host also clamps the sort count).
     uniform uint max_sort_pairs)
 {
@@ -42,11 +43,55 @@ void binEmit(
     uint gid = depth_sorted_ids[rank];
 
     SplatTiles tiles;
-    SplatTiles.make(blend_data[gid], camera[0].image_size, tiles);
+    SplatTiles.make(blend_data[gid], camera[0].image_size, compact_box_mult, tiles);
     uint2 tile;
     tiles.walk(pair - pair_offset_by_depth[rank], tile);
 
     uint num_tiles_x = (uint(camera[0].image_size.x) + TILE_WIDTH - 1u) / TILE_WIDTH;
     tile_keys[pair] = tile.y * num_tiles_x + tile.x;
     values[pair] = gid;
+}
+
+// Alternative: walk a depth-ranked splat's strips once, writing its disjoint
+// scanned interval. A stable tile sort sees exactly the same ordering.
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void binEmitSplats(
+    uint3 dtid: SV_DispatchThreadID,
+    StructuredBuffer<BlendData> blend_data,
+    StructuredBuffer<CameraData> camera,
+    StructuredBuffer<uint> depth_sorted_ids,
+    StructuredBuffer<uint> depth_count,
+    StructuredBuffer<uint> pair_offset_by_depth,
+    StructuredBuffer<uint> pair_total,
+    RWStructuredBuffer<uint> tile_keys,
+    RWStructuredBuffer<uint> values,
+    uniform float compact_box_mult,
+    uniform uint max_sort_pairs)
+{
+    uint rank = dtid.x;
+    uint count = depth_count[0];
+    if (rank >= count) return;
+    uint pair = pair_offset_by_depth[rank];
+    uint end = rank + 1u < count ? pair_offset_by_depth[rank + 1u] : pair_total[0];
+    end = min(end, max_sort_pairs);
+    if (pair >= end) return;
+    uint gid = depth_sorted_ids[rank];
+    SplatTiles tiles;
+    if (!SplatTiles.make(blend_data[gid], camera[0].image_size, compact_box_mult, tiles)) return;
+    uint tiles_x = (uint(camera[0].image_size.x) + TILE_WIDTH - 1u) / TILE_WIDTH;
+    bool rows = tiles.row_major();
+    uint first = rows ? tiles.tile_min.y : tiles.tile_min.x;
+    uint last = rows ? tiles.tile_max.y : tiles.tile_max.x;
+    for (uint strip = first; strip <= last && pair < end; ++strip)
+    {
+        uint lo, hi;
+        if (!tiles.span(rows, strip, lo, hi)) continue;
+        for (uint index = lo; index <= hi && pair < end; ++index)
+        {
+            tile_keys[pair] = rows ? strip * tiles_x + index : index * tiles_x + strip;
+            values[pair] = gid;
+            ++pair;
+        }
+    }
 }

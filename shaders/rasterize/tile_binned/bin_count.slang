@@ -39,6 +39,7 @@ void binCount(
     uniform uint mip_enabled,
     uniform float kernel_size,                         // 2D dilation (0.3 vanilla / 0.1 mip)
     uniform float z_near,
+    uniform float compact_box_mult,
     uniform uint max_splats)
 {
     uint gid = dtid.x;
@@ -94,7 +95,7 @@ void binCount(
 
     // bin_emit replays this exact walk, so its pairs match the scanned offsets.
     SplatTiles tiles;
-    if (!SplatTiles.make(bd, camera[0].image_size, tiles))
+    if (!SplatTiles.make(bd, camera[0].image_size, compact_box_mult, tiles))
         return;
     uint2 unused_tile;
     uint count = tiles.walk(0xFFFFFFFFu, unused_tile);

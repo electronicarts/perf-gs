@@ -24,11 +24,13 @@ class ImageLoss(ComputePass):
         "ssim_maps": ("losses/ssim_loss.slang", "ssimComputeMaps"),
         "ssim_grad": ("losses/ssim_loss.slang", "ssimGradient"),
     }
+    FUSED_SSIM = {"ssim_grad3": ("losses/ssim_loss3.slang", "ssimGradient3")}
 
     def __init__(self, commands: CommandRecorder, kernels: KernelLibrary, *,
                  resources: LossResources, width: int, height: int,
                  config: LossConfig) -> None:
-        super().__init__(commands, kernels)
+        super().__init__(commands, kernels,
+                         extra_kernels=[self.FUSED_SSIM] if config.ssim_window == 3 else [])
         self._r = resources
         self._width = width
         self._height = height
@@ -38,11 +40,22 @@ class ImageLoss(ComputePass):
     def image_gradient(self) -> spy.Texture:
         return self._r.image_gradient
 
-    def record(self, *, rendered: spy.Texture, target: spy.Texture, stbn_kwargs: dict) -> None:
+    def record(self, *, rendered: spy.Texture, target: spy.Texture, stbn_kwargs: dict,
+               iteration: int = 0, image_size: tuple[int, int] | None = None) -> None:
         config, r = self.config, self._r
-        threads = [self._width, self._height, 1]
-        dims = spy.uint2(self._width, self._height)
-        if config.ssim_weight > 0:
+        width, height = image_size or (self._width, self._height)
+        threads = [width, height, 1]
+        dims = spy.uint2(width, height)
+        fused = (config.ssim_window == 3 and
+                 (not config.ssim_window_until or iteration < config.ssim_window_until))
+        if config.ssim_weight > 0 and fused:
+            with self._marker_group("ssim_grad3"):
+                self._dispatch(self._k.ssim_grad3, "ssim_grad3",
+                    thread_count=threads, output_image=rendered, target_image=target,
+                    dL_dC=r.image_gradient, frame_dim=dims,
+                    lambda_ssim=config.ssim_weight, w_alpha=config.alpha_weight,
+                    lambda_l2=config.l2_weight, **stbn_kwargs)
+        elif config.ssim_weight > 0:
             with self._marker_group("ssim_maps"):
                 self._dispatch(self._k.ssim_maps, "ssim_maps",
                     thread_count=threads,

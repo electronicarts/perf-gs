@@ -12,6 +12,7 @@ from trainer.common.lens import parse_strength
 from trainer.config.config import (
     DensifyConfig,
     LossConfig,
+    OptimizerConfig,
     RasterConfig,
     RegularizationConfig,
     StbnConfig,
@@ -129,15 +130,61 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--opacity-reg", type=float,
                         default=RegularizationConfig.opacity_weight)
     parser.add_argument("--scale-reg", type=float, default=RegularizationConfig.scale_weight)
+    parser.add_argument("--adam-beta1", type=float, default=OptimizerConfig.beta1)
+    parser.add_argument("--adam-beta2", type=float, default=OptimizerConfig.beta2)
+    parser.add_argument("--adam-eps", type=float, default=OptimizerConfig.eps)
+    parser.add_argument("--opacity-entropy", type=float, default=OptimizerConfig.opacity_entropy,
+                        help="decoupled opacity entropy weight (0 = off).")
+    parser.add_argument("--opacity-entropy-window", type=int, default=OptimizerConfig.opacity_entropy_window)
+    parser.add_argument("--opacity-entropy-stride", type=int, default=OptimizerConfig.opacity_entropy_stride)
+    parser.add_argument("--scale-reg-decoupled", type=float, default=OptimizerConfig.scale_reg_decoupled,
+                        help="decoupled scale shrink weight applied in Adam (0 = off).")
+    parser.add_argument("--sparse-adam", action="store_true", default=OptimizerConfig.sparse_adam,
+                        help="skip Adam updates for splats with zero gradient in the current view (--fused-backward-adam).")
+    parser.add_argument("--ema-decay", type=float, default=OptimizerConfig.ema_decay,
+                        help="post-densify EMA tail decay for opacity/log_scale (e.g. 0.98; 0 = off).")
+    parser.add_argument("--res-downscales", type=float, nargs="*", default=None,
+                        help="progressive training resolution downscale factors (e.g. 4 2).")
+    parser.add_argument("--res-downscale-until", type=int, nargs="*", default=None,
+                        help="last step for each --res-downscales stage (e.g. 400 600).")
+    parser.add_argument("--batch-sizes", type=int, nargs="*", default=None,
+                        help="multi-view batch sizes per stage (e.g. 4 2; default: 1).")
+    parser.add_argument("--batch-size-until", type=int, nargs="*", default=None,
+                        help="last step for each batch size before the final one (e.g. 800).")
     parser.add_argument("--w-alpha", type=float, default=LossConfig.alpha_weight,
                     help="alpha loss weight; set > 0 for RGBA targets (e.g. 1.0)")
     _shared(parser, "lambda_ssim")
+    parser.add_argument("--ssim-window", type=int, choices=(3, 11), default=LossConfig.ssim_window,
+                        help="training SSIM window. 3 uses a fused local gradient kernel; evaluation uses 11.")
+    parser.add_argument("--ssim-window-until", type=int, default=LossConfig.ssim_window_until,
+                        help="last training step using 3x3 SSIM before restoring 11x11; 0 uses one window throughout.")
     _shared(parser, "max_splats")
     _shared(parser, "final_splat_fraction")
     parser.add_argument("--max-sort-pairs", type=int, help="Training renderer's splat–tile pair capacity; defaults to a budget derived from --max-splats.")
     parser.add_argument("--z-near-cull", type=float, default=RasterConfig.z_near_cull,
                     help="view-space depth floor for bin cull; raise for scenes "
                          "where points can land near a camera pose (e.g. 0.2)")
+    parser.add_argument("--compact-box-mult", type=float, default=RasterConfig.compact_box_mult,
+                        help="training binning squared-radius multiplier in (0, 1]; 1 uses full coverage.")
+    parser.add_argument("--compact-box-until", type=int, default=RasterConfig.compact_box_until,
+                        help="last training step using compact binning; 0 uses it for the whole run.")
+    parser.add_argument("--bin-emit-mode", choices=("pair", "splat"), default=RasterConfig.bin_emit_mode,
+                        help="emit each sorted tile pair independently or walk each depth-sorted splat once.")
+    parser.add_argument("--fast-backward", action=argparse.BooleanOptionalAction,
+                        default=RasterConfig.fast_backward,
+                        help="Back-to-front half2 + atomic_float AoS backward (hardness==1, gaussian, no STBN).")
+    parser.add_argument("--coopmat-backward", action=argparse.BooleanOptionalAction,
+                        default=RasterConfig.coopmat_backward,
+                        help="Use Tensor-Core CoopMat m16n8k16 for moment reductions in fast backward (1 warp/wg, requires --fast-backward and cooperative_matrix).")
+    parser.add_argument("--fused-backward-adam", action=argparse.BooleanOptionalAction,
+                        default=RasterConfig.fused_backward_adam,
+                        help="Fuse projectionBackwardAoS + shBackward + accumulateIter + Adam into one kernel (requires --fast-backward, no opacity/scale reg).")
+    parser.add_argument("--fused-binning", action=argparse.BooleanOptionalAction,
+                        default=RasterConfig.fused_binning,
+                        help="Fuse projection + SH forward + tile count + pair emit with single 32-bit (tile|depth) radix sort.")
+    parser.add_argument("--fused-binning-depth-bits", type=int,
+                        default=RasterConfig.fused_binning_depth_bits,
+                        help="Depth key bits packed below tile_id when --fused-binning is active (total capped at 32).")
     parser.add_argument("--profile-every", type=int, default=0,
                     help="profile one full step every N iters (0 to disable)")
     parser.add_argument("--morton-every", type=int, default=0,
@@ -165,6 +212,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sad-tau-prune", type=float, default=StructureConfig.tau_prune,
                     help="SAD prune_ratio_threshold: prune if low_ratio (fraction of views "
                          "with eta<0.1) exceeds this (SADGS 0.8)")
+    parser.add_argument("--optimizer-prune-fraction", type=float,
+                        default=StructureConfig.optimizer_prune_fraction,
+                        help="prune this fraction of the population by opacity Adam sensitivity on structure ticks.")
     parser.add_argument("--sad-grad-threshold", type=float,
                     default=StructureConfig.grad_threshold,
                     help="SAD is_grad_high floor: avg 2D-grad magnitude a gaussian must exceed "
@@ -173,6 +223,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="accumulate an eta sample every N iters (SADGS iteration%%10==0). "
                          "eta_max is a running max, so sampling every iter (=1) inflates it "
                          "and oversizes splits. Default 10 matches SADGS.")
+    parser.add_argument("--screen-grad-every", type=int, default=1,
+                    help="track per-pixel screen gradient stats every N steps during densification "
+                         "(also forced on structure accumulation steps; 1 = every step).")
     parser.add_argument("--sad-structure-every", type=int, default=500,
                     help="DUAL SCHEDULE (paper Sec 4): run the aggressive structure-aware "
                          "densify every N iters (paper: 500), while the gentle AbsGS gradient "
@@ -215,6 +268,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sad-reset-decay", type=float, default=DensifyConfig.reset_decay,
                     help="RELATIVE-reset multiplier (SADGS opacity_reset_decay=0.1). "
                          "Only used with --sad-relative-reset.")
+    parser.add_argument("--probe-splitting", action=argparse.BooleanOptionalAction, default=False,
+                        help="Selective 3x3x3 probe-guided child creation during structure splits.")
+    parser.add_argument("--probe-radius", type=float, default=StructureConfig.probe_radius)
+    parser.add_argument("--probe-split-ratio", type=float, default=StructureConfig.probe_split_ratio)
+    parser.add_argument("--probe-loss-ratio", type=float, default=StructureConfig.probe_loss_ratio)
+    parser.add_argument("--sad-eta-high", type=float, default=StructureConfig.eta_high_threshold)
+    parser.add_argument("--sad-eta-low", type=float, default=StructureConfig.eta_low_threshold)
     parser.add_argument("--densify-diag", action="store_true",
                     help="when a structure-aware densify tick overflows --max-splats, "
                          "also print its split-gate breakdown (view counts, high-view "

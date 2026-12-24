@@ -55,6 +55,9 @@ struct AdamState
     uint4 rot_mv;
     uint opacity_mv;
     uint3 color_mv;
+#ifdef TRACK_OPACITY_MOMENT_AGE
+    uint opacity_age;
+#endif
 };
 
 AdamMoments loadAdamMoments(AdamState s)
@@ -82,12 +85,18 @@ AdamState storeAdamMoments(AdamMoments m, uint seed)
     s.rot_mv = packBf16(m.rot_m, m.rot_v, rng);
     s.opacity_mv = packBf16(m.opacity_m, m.opacity_v, rng);
     s.color_mv = packBf16(m.color_m, m.color_v, rng);
+#ifdef TRACK_OPACITY_MOMENT_AGE
+    s.opacity_age = 0u;
+#endif
     return s;
 }
 #else
 struct AdamState
 {
     AdamMoments moments;
+#ifdef TRACK_OPACITY_MOMENT_AGE
+    uint opacity_age;
+#endif
 };
 
 AdamMoments loadAdamMoments(AdamState s)
@@ -99,6 +108,9 @@ AdamState storeAdamMoments(AdamMoments m, uint seed)
 {
     AdamState s;
     s.moments = m;
+#ifdef TRACK_OPACITY_MOMENT_AGE
+    s.opacity_age = 0u;
+#endif
     return s;
 }
 #endif

@@ -40,10 +40,13 @@ float3x3 projectionJacobian(
     float tan_fovx = 0.5 * frame_dim.x / abs(fx);
     float tan_fovy = 0.5 * frame_dim.y / abs(fy);
 
+    // Frustum center in normalized view rays (x/z, y/z); equals (0, 0) when centered.
+    float center_x = -view_to_clip[0][2] / view_to_clip[0][0];
+    float center_y = -view_to_clip[1][2] / view_to_clip[1][1];
     float limx = 1.3 * tan_fovx;
     float limy = 1.3 * tan_fovy;
-    float txtz = clamp(mean_vs.x / mean_vs.z, -limx, limx);
-    float tytz = clamp(mean_vs.y / mean_vs.z, -limy, limy);
+    float txtz = clamp(mean_vs.x / mean_vs.z, center_x - limx, center_x + limx);
+    float tytz = clamp(mean_vs.y / mean_vs.z, center_y - limy, center_y + limy);
 
     return float3x3(
         fx / mean_vs.z, 0.0, -fx * txtz / mean_vs.z,

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from trainer.config.config_types import MaskMode
 from trainer.config.config_types import DensificationMode
 
 if TYPE_CHECKING:
@@ -23,6 +24,14 @@ def validate_training_config(args: argparse.Namespace, *, n_cams: int, n_train: 
     Runs once the scene and holdout split are known; the CLI defaults always pass.
     """
     mode = DensificationMode(args.densify_mode)
+    try:
+        mask_mode = MaskMode(args.mask_mode)
+    except ValueError as error:
+        raise ConfigError(f"Invalid mask mode: {args.mask_mode!r}") from error
+
+    if mask_mode != MaskMode.NONE and args.w_alpha > 0:
+        raise ConfigError("--w-alpha cannot be combined with --mask-mode: "
+                          "masking uses the target alpha channel. Set --w-alpha 0.")
 
     if args.iters < 1 and not (args.preset == "quality+" and args.iters == 0):
         raise ConfigError(f"--iters must be >= 1, got {args.iters}.")

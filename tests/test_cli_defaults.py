@@ -59,6 +59,7 @@ EXPECTED_DEFAULTS = {
     "opacity_reg": 0.0,
     "scale_reg": 0.0,
     "w_alpha": 0.0,
+    "mask_mode": "none",
     "lambda_ssim": 0.3,
     "max_splats": 2_600_000,
     "max_sort_pairs": None,

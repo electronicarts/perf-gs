@@ -215,7 +215,11 @@ def _train_scene(device, tmp_path, monkeypatch, residency: str) -> np.ndarray:
         packed_bytes = 2 * 16 * 16 * 4
         if residency == "stream":
             assert ram["packed_training_images_bytes"] == packed_bytes
-            assert cache == {"training_images_bytes": 0, "structure_fields_bytes": 0}
+            assert cache == {
+                "training_images_bytes": 0,
+                "structure_fields_bytes": 0,
+                "tile_masks_bytes": 0,
+            }
         else:
             assert ram["packed_training_images_bytes"] == 0
             assert cache["training_images_bytes"] >= packed_bytes

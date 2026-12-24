@@ -11,6 +11,10 @@
 #include "../../primitives/gaussian/accutile.slang"
 #include "common/execution.slang"
 
+#ifndef MASKING_ENABLED
+#define MASKING_ENABLED 0
+#endif
+
 struct SplatTiles
 {
     EllipseParams e;
@@ -47,7 +51,7 @@ struct SplatTiles
 
     // Walks the crossed tiles strip by strip along the shorter axis and returns how many there are,
     // stopping at the nth one (nth_tile = (tx, ty)) when nth is below that count.
-    uint walk(uint nth, out uint2 nth_tile)
+    uint walkDense(uint nth, out uint2 nth_tile)
     {
         nth_tile = uint2(0u);
         uint count = 0u;
@@ -87,6 +91,58 @@ struct SplatTiles
         }
         return count;
     }
+
+#if MASKING_ENABLED
+    uint walkStrip(uint lo, uint hi, uint fixed_coord, bool rows, uint wanted,
+                   StructuredBuffer<uint> tile_mask, uint num_tiles_x, out uint2 tile)
+    {
+        uint count = 0u;
+        tile = uint2(0u);
+        for (uint v = lo; v <= hi; ++v)
+        {
+            uint2 p = rows ? uint2(v, fixed_coord) : uint2(fixed_coord, v);
+            if (tile_mask[p.y * num_tiles_x + p.x] != 0u)
+            {
+                if (count == wanted) tile = p;
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    uint walkMasked(uint nth, out uint2 nth_tile,
+                    StructuredBuffer<uint> tile_mask, uint num_tiles_x)
+    {
+        nth_tile = uint2(0u);
+        uint count = 0u;
+        bool rows = accuTileIterateRows(tile_min, tile_max);
+        uint first = rows ? tile_min.y : tile_min.x;
+        uint last = rows ? tile_max.y : tile_max.x;
+        for (uint strip = first; strip <= last; ++strip)
+        {
+            uint lo, hi;
+            bool intersects;
+            if (rows)
+                intersects = accuTileRowTiles(e, mean_2d, bbox_min, bbox_max, y_d_args,
+                                              strip, tile_min.x, tile_max.x, lo, hi);
+            else
+                intersects = accuTileColTiles(e, mean_2d, bbox_min, bbox_max, x_d_args,
+                                              strip, tile_min.y, tile_max.y, lo, hi);
+            if (!intersects) continue;
+            uint2 tile;
+            uint n = walkStrip(lo, hi, strip, rows, nth - count, tile_mask, num_tiles_x, tile);
+            if (nth - count < n)
+            {
+                nth_tile = tile;
+                return count + n;
+            }
+            count += n;
+        }
+        return count;
+    }
+
+#endif
+
 }
 
 #endif // TRAINER_SPLAT_TILES_SLANG

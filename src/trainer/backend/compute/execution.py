@@ -2,8 +2,7 @@
 
 """Execution constants shared with ``shaders/common/execution.slang``."""
 
-TILE_WIDTH = 8
-TILE_HEIGHT = 8
+from trainer.common.execution import TILE_HEIGHT as TILE_HEIGHT, TILE_WIDTH as TILE_WIDTH
 TILE_AREA = 64
 CLUSTER_SIZE = 128
 RADIX_DIGITS = 256

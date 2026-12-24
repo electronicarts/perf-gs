@@ -47,3 +47,17 @@ def test_schedule_config_from_args_defaults() -> None:
     assert sc.psnr_curve_every == 0
     assert sc.morton_every == 0
     assert sc.stream_every == 10
+
+
+def test_mask_mode_rejects_unknown_values():
+    import pytest
+    from pathlib import Path
+    from trainer.config.config import LossConfig
+    from trainer.config.config_types import MaskMode
+    from trainer.data.targets import load_training_mask
+
+    assert LossConfig(mask_mode="segment").mask_mode is MaskMode.SEGMENT
+    with pytest.raises(ValueError):
+        LossConfig(mask_mode="segmnt")
+    with pytest.raises(ValueError):
+        load_training_mask(None, Path("."), 1, 1, mask_mode="segmnt")

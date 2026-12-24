@@ -36,9 +36,16 @@ void binCount(
     RWStructuredBuffer<uint> depth_count,              // [1] splats the depth sort orders
     StructuredBuffer<uint> cluster_visible,            // [ceil(max_splats/128)]
     StructuredBuffer<float> filter_3D,                 // [max_splats], mip 3D size (0=off)
+#if MASKING_ENABLED
+    StructuredBuffer<uint> tile_mask,
+#endif
     uniform uint mip_enabled,
     uniform float kernel_size,                         // 2D dilation (0.3 vanilla / 0.1 mip)
     uniform float z_near,
+#if MASKING_ENABLED
+    uniform uint mask_enabled,
+    uniform uint num_tiles_x,
+#endif
     uniform uint max_splats)
 {
     uint gid = dtid.x;
@@ -97,7 +104,15 @@ void binCount(
     if (!SplatTiles.make(bd, camera[0].image_size, tiles))
         return;
     uint2 unused_tile;
-    uint count = tiles.walk(0xFFFFFFFFu, unused_tile);
+#if MASKING_ENABLED
+    uint count;
+    if (mask_enabled != 0u)
+        count = tiles.walkMasked(0xFFFFFFFFu, unused_tile, tile_mask, num_tiles_x);
+    else
+        count = tiles.walkDense(0xFFFFFFFFu, unused_tile);
+#else
+    uint count = tiles.walkDense(0xFFFFFFFFu, unused_tile);
+#endif
     tile_count_per_gaussian[gid] = count;
     if (count > 0u)
         depth_keys[gid] = depthToSortable(depth_vs);

@@ -91,6 +91,27 @@ Each run writes its resolved `config.json`, training `log.jsonl` and `densify_lo
 | `--write-ground-truths` | Save the corresponding reference photos as `cams/cam_*/gt.png`. |
 | `--save-ply` | Export `output.ply` after the last step. Works independently of evaluation. |
 
+### Dataset masks
+
+Pass `--mask-mode ignore`, `segment`, or `segment_and_ignore` to use image alpha and
+sidecar masks from `masks/`. Sidecars preserve the image's relative directory and are
+matched as `masks/<image name>`, `masks/<image name>.png`, `masks/<stem>.png`, or
+`masks/<stem>_mask.png`. Multiple matches are an error. Missing sidecars emit a warning
+when a masks directory exists or the image has no alpha; image alpha is still used.
+
+`ignore` removes masked pixels from the photometric loss and metrics and skips fully
+masked raster tiles. `segment` keeps masked pixels out of RGB loss but supervises them
+as empty space. `segment_and_ignore` uses sidecar values below 128 as ignored, 128
+through 250 as segmented, and 251 or above as valid. RGB and segmentation gradients
+are normalized independently by their respective pixel counts, with each scale capped at 64
+to limit amplification for very small masks. A warning identifies masks that reach the cap. Masks also apply to
+stereo seed selection, lens calibration, and structure-aware densification.
+
+Mask-enabled evaluation excludes views without valid pixels from metric averages and
+reports how many views contributed. Ground-truth exports retain the original alpha.
+`--w-alpha` cannot be combined with masking: both currently require the target's alpha
+channel. Use `--w-alpha 0` with a mask mode; segmentation still supervises empty space.
+
 To train room headlessly, export the result and open it in the PLY viewer, run
 
 ```sh

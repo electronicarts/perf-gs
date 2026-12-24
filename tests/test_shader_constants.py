@@ -43,3 +43,15 @@ def test_tile_area_is_consistent() -> None:
 @pytest.mark.parametrize("degree", range(sh.SH_MAX_DEGREE + 1))
 def test_sh_degree_round_trips_through_rest_floats(degree: int) -> None:
     assert sh.sh_degree_from_rest_floats(sh.sh_rest_coeffs(degree) * 3) == degree
+
+
+def test_mask_thresholds_match_shader_and_separate_rgba8_states() -> None:
+    import numpy as np
+    from trainer.common.masking import MASK_SEGMENT_THRESHOLD, MASK_VALID_THRESHOLD
+
+    shader = (SHADERS_DIR / "common/masking.slang").read_text(encoding="utf-8")
+    constants = dict(re.findall(r"^static const float (MASK_\w+) = ([0-9.]+);", shader, re.M))
+    assert float(constants["MASK_VALID_THRESHOLD"]) == MASK_VALID_THRESHOLD
+    assert float(constants["MASK_SEGMENT_THRESHOLD"]) == MASK_SEGMENT_THRESHOLD
+    ignored, segmented, valid = np.array([0, 128, 255], dtype=np.float32) / 255
+    assert ignored < MASK_SEGMENT_THRESHOLD <= segmented < MASK_VALID_THRESHOLD <= valid

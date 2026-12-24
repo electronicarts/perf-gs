@@ -14,7 +14,7 @@ from enum import StrEnum
 
 from trainer.frontend.settings import TrainingSetup
 
-LOG_CAPACITY = 400
+LOG_CAPACITY = 4000
 # Success/info toast lifetime; errors and warnings never expire, so a failure can't scroll away unread.
 NOTICE_TTL_S = 6.0
 MAX_NOTICES = 3
@@ -64,8 +64,9 @@ KIND_NONE = "none"
 KIND_COLMAP = "colmap"
 KIND_IMAGES = "images"
 
-# COLMAP matcher choices offered by the panel (order == combo order).
+# COLMAP matcher and SfM mapper choices offered by the panel (order == combo order).
 MATCHERS = ("exhaustive", "sequential", "vocab_tree")
+MAPPERS = ("auto", "slang", "glomap", "colmap")
 
 # Notice severities.
 OK = "ok"
@@ -322,6 +323,7 @@ class Snapshot:
     notices: tuple[Notice, ...] = ()
     confirm: Confirm | None = None
     matcher: str = MATCHERS[0]
+    mapper: str = MAPPERS[0]
     recon_cuda: bool = True
     next_run_setup: bool = False
     log: tuple[str, ...] = ()
@@ -534,7 +536,7 @@ class Session:
     Render thread: reads snapshots, posts commands. Orchestrator: takes commands, publishes transitions.
     """
 
-    def __init__(self, mode: str = MODE_TRAIN, log_lines: int = 40,
+    def __init__(self, mode: str = MODE_TRAIN, log_lines: int = LOG_CAPACITY,
                  setup: TrainingSetup | None = None,
                  clock=time.monotonic) -> None:
         self._lock = threading.RLock()
@@ -567,6 +569,11 @@ class Session:
     def matcher(self) -> str:
         with self._lock:
             return self._snap.matcher
+
+    @property
+    def mapper(self) -> str:
+        with self._lock:
+            return self._snap.mapper
 
     @property
     def recon_cuda(self) -> bool:
@@ -610,6 +617,16 @@ class Session:
         with self._lock:
             self._snap = replace(self._snap,
                                  matcher=MATCHERS[int(index) % len(MATCHERS)])
+
+    def set_mapper(self, mapper: str) -> None:
+        with self._lock:
+            chosen = str(mapper) if str(mapper) in MAPPERS else MAPPERS[0]
+            self._snap = replace(self._snap, mapper=chosen)
+
+    def set_mapper_index(self, index: int) -> None:
+        with self._lock:
+            self._snap = replace(self._snap,
+                                 mapper=MAPPERS[int(index) % len(MAPPERS)])
 
     def set_recon_cuda(self, enabled: bool) -> None:
         with self._lock:
@@ -701,9 +718,14 @@ class Session:
     def dataset_reconstructing(self) -> None:
         with self._lock:
             self._snap = replace(self._snap,
-                                 dataset_state=DatasetState.RECONSTRUCTING,
+                                 dataset_state=DatasetState.RECONSTRUCTING, dataset_error="",
                                  activity=Activity(label="Reconstructing",
                                                    fraction=0.0))
+
+    def dataset_reconstruction_failed(self, reason: str) -> None:
+        with self._lock:
+            self._snap = replace(self._snap, dataset_state=DatasetState.READY,
+                                 dataset_error=reason, activity=Activity())
 
     def dataset_ready(self, info: DatasetInfo) -> None:
         with self._lock:

@@ -51,24 +51,26 @@ class PrimitiveIO:
         return self.storage.layout.dtype
 
     def count(self) -> int:
-        return int(self.storage.active_count.to_numpy().view(np.uint32)[0])
+        return int(self.storage.active_count.storage.to_numpy().view(np.uint32)[0])
 
     def set_count(self, n: int) -> None:
         assert 0 <= n <= self.capacity, f"primitive count {n} out of range [0, {self.capacity}]"
-        self.storage.active_count.copy_from_numpy(np.array([n], dtype=np.uint32))
+        self.storage.active_count.storage.copy_from_numpy(np.array([n], dtype=np.uint32))
 
     def write(self, records: np.ndarray) -> None:
         """Replace the live primitives with ``records`` (the layout dtype)."""
         assert records.dtype == self.dtype, f"records dtype {records.dtype} != {self.dtype}"
         n = records.shape[0]
         assert n <= self.capacity, f"{n} primitives exceed capacity {self.capacity}"
-        self.storage.values.copy_from_numpy(
-            np.ascontiguousarray(records).view(np.float32).reshape(-1))
+        # The allocated byte layout is cached in dtype for the buffer's lifetime.
+        if n:
+            self.storage.values.storage.copy_from_numpy(
+                np.ascontiguousarray(records).view(np.uint8))
         self.set_count(n)
 
     def read(self) -> np.ndarray:
         """The live primitives as layout-dtype records."""
-        raw = self.storage.values.to_numpy()
+        raw = self.storage.values.storage.to_numpy()
         return np.frombuffer(raw, dtype=self.dtype)[:self.count()].copy()
 
     def clear_features_rest(self) -> None:
@@ -83,11 +85,11 @@ class PrimitiveIO:
             return
         assert features_rest.shape[1] == self.sh.rest_floats, (
             f"features_rest width {features_rest.shape[1]} != rest_floats {self.sh.rest_floats}")
-        self.sh.features_rest.copy_from_numpy(
+        self.sh.features_rest.storage.copy_from_numpy(
             pack_features_rest(np.ascontiguousarray(features_rest, dtype=np.float32)))
 
     def read_features_rest(self, n: int) -> np.ndarray:
         """``(n, rest_floats)`` SH rest coefficients of the first n slots."""
-        packed = np.frombuffer(self.sh.features_rest.to_numpy(),
+        packed = np.frombuffer(self.sh.features_rest.storage.to_numpy(),
                                dtype=np.uint32)[:n * self.sh.feat_uints]
         return unpack_features_rest(packed, n, self.sh.rest_floats)

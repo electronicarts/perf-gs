@@ -84,7 +84,7 @@ def _contrasts(first, second, rng):
 def fit_lens_strength(scene_dir: Path, train_images: dict[str, int], targets, *,
                       use_mask: bool = False) -> tuple[float, int]:
     """Return the dimensionless strength and fit support, using native float sRGB targets."""
-    sparse, fmt = _find_sparse_dir(scene_dir)
+    sparse, fmt = _find_sparse_dir(scene_dir, require_points3d=False)
     if fmt != "bin" or not (sparse / "images.bin").is_file():
         return 0., 0
     names = sorted(train_images)

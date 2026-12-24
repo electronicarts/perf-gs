@@ -31,11 +31,13 @@ def _open_device(
     enable_debug: bool,
     shader_debug_info: bool,
     defines: dict[str, str] | None,
+    enable_hot_reload: bool,
 ) -> spy.Device:
     if not shader_debug_info and not defines:
         return spy.create_device(
             type=_BACKEND_MAP[backend],
             enable_debug_layers=enable_debug,
+            enable_hot_reload=enable_hot_reload,
             include_paths=[SHADERS_DIR],
         )
 
@@ -50,7 +52,7 @@ def _open_device(
     return spy.Device(
         type=_BACKEND_MAP[backend],
         enable_debug_layers=enable_debug,
-        enable_hot_reload=True,
+        enable_hot_reload=enable_hot_reload,
         compiler_options=compiler_options,
     )
 
@@ -60,23 +62,27 @@ def create_device(
     enable_debug: bool = False,
     shader_debug_info: bool = False,
     defines: dict[str, str] | None = None,
+    *,
+    enable_hot_reload: bool = False,
 ) -> spy.Device:
     """Create a SlangPy device with ``shaders/`` on the include path.
 
     ``shader_debug_info`` adds source-line mapping for Nsight without lowering optimization;
     ``defines`` are preprocessor macros injected into every shader compile. Devices without
     64-bit integer buffer atomics automatically fall back to ``FIXED_POINT_INT32=1``.
+    Hot reload is opt-in because it invalidates reflection held by live typed buffers.
     """
     if backend not in _BACKEND_MAP:
         raise ValueError(f"unknown backend {backend!r}; expected one of {list(_BACKEND_MAP)}")
 
-    device = _open_device(backend, enable_debug, shader_debug_info, defines)
+    device = _open_device(backend, enable_debug, shader_debug_info, defines, enable_hot_reload)
     device_defines = fixed_point_shader_defines(device)
     if device_defines and not all(k in (defines or {}) for k in device_defines):
         device.close()
         device = _open_device(
             backend, enable_debug, shader_debug_info,
             {**device_defines, **(defines or {})},
+            enable_hot_reload,
         )
     return device
 

@@ -218,4 +218,3 @@ def test_run_suite_ensures_stbn_only_for_uncached_stbn_presets(tmp_path, monkeyp
     ensured.clear()
     gate.run_suite(code_root, ["bicycle"], ["ultrafast"], dataset_root=dataset_root)
     assert ensured == []
-

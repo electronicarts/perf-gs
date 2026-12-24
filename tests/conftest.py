@@ -75,3 +75,27 @@ def gpu_device(request: pytest.FixtureRequest) -> spy.Device:
 @pytest.fixture(scope="session")
 def math_module(gpu_device):
     return spy.Module.load_from_file(gpu_device, str(Path(__file__).with_name("shaders") / "math_tests.slang"))
+
+
+@pytest.fixture
+def write_sparse_scene():
+    """A two-view PINHOLE model and matching rasters for pipeline tests."""
+    from PIL import Image
+
+    def write_model(sparse: Path, images: Path | None = None) -> None:
+        sparse.mkdir(parents=True, exist_ok=True)
+        (sparse / "cameras.txt").write_text("1 PINHOLE 16 16 16 16 8 8\n", encoding="ascii")
+        (sparse / "images.txt").write_text(
+            "1 1 0 0 0 0 0 0 1 a.jpg\n8 8 1\n"
+            "2 1 0 0 0 -1 0 0 1 b.jpg\n4 8 1\n",
+            encoding="ascii",
+        )
+        (sparse / "points3D.txt").write_text(
+            "1 0 0 4 128 128 128 0 1 0 2 0\n", encoding="ascii",
+        )
+        if images is not None:
+            images.mkdir(parents=True, exist_ok=True)
+            for name in ("a.jpg", "b.jpg"):
+                Image.new("RGB", (16, 16)).save(images / name)
+
+    return write_model

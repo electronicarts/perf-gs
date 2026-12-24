@@ -8,15 +8,19 @@ benchmark runs fetch them on demand into ``.stbn/`` (also available via
 """
 from __future__ import annotations
 
+from collections.abc import Callable
+from contextlib import contextmanager
+import errno
 import http.client
 import io
+import os
+from pathlib import Path
 import shutil
 import time
 import urllib.error
 import urllib.request
+from uuid import uuid4
 import zipfile
-from collections.abc import Callable
-from pathlib import Path
 
 import numpy as np
 from PIL import Image
@@ -69,7 +73,7 @@ def _progress(downloaded: int, total: int) -> str:
 def _fetch(url: str, dest: Path, log: Callable[[str], None], *,
            progress: bool = True, retries: int = 3) -> None:
     """Stream ``url`` to ``dest`` via a ``.part`` rename so an interrupted transfer never looks complete."""
-    part = dest.with_name(dest.name + ".part")
+    part = dest.with_name(dest.name + f".{uuid4().hex}.part")
     part.parent.mkdir(parents=True, exist_ok=True)
     attempts = max(1, int(retries))
     last_error: BaseException | None = None
@@ -179,7 +183,66 @@ def is_valid_nvidia_volume(path: Path) -> bool:
         return False
 
 
+@contextmanager
+def _cache_lock(cache_dir: Path, *, timeout_s: float = 120.0):
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    with (cache_dir / ".download.lock").open("a+b") as lock:
+        locked = False
+        try:
+            if os.name == "nt":
+                import msvcrt
+                deadline = time.monotonic() + timeout_s
+                while True:
+                    lock.seek(0)
+                    try:
+                        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError as exc:
+                        if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLOCK):
+                            raise
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                f"timed out acquiring STBN cache lock: {cache_dir}"
+                            ) from exc
+                        time.sleep(0.1)
+            else:
+                import fcntl
+                deadline = time.monotonic() + timeout_s
+                while True:
+                    try:
+                        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        locked = True
+                        break
+                    except OSError as exc:
+                        if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                            raise
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                f"timed out acquiring STBN cache lock: {cache_dir}"
+                            ) from exc
+                        time.sleep(0.1)
+            yield
+        finally:
+            if locked:
+                if os.name == "nt":
+                    import msvcrt
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
 def download(cache_dir: Path | None = None, *, force: bool = False, keep_zip: bool = False,
+             log: Callable[[str], None] = print) -> Path:
+    """Serialize downloads and publication across processes sharing a cache."""
+    cache_dir = Path(cache_dir) if cache_dir is not None else stbn_table.default_cache_dir()
+    with _cache_lock(cache_dir):
+        return _download_locked(cache_dir, force=force, keep_zip=keep_zip, log=log)
+
+
+def _download_locked(cache_dir: Path | None = None, *, force: bool = False, keep_zip: bool = False,
              log: Callable[[str], None] = print) -> Path:
     """Fetch + convert the scalar STBN volume to where the trainer reads it; returns its ``.npy`` path."""
     cache_dir = Path(cache_dir) if cache_dir is not None else stbn_table.default_cache_dir()
@@ -215,7 +278,7 @@ def download(cache_dir: Path | None = None, *, force: bool = False, keep_zip: bo
     _fetch(LICENSE_URL, assets / LICENSE_NAME, log, progress=False)
     _write_notice(assets, volume)
     # Write via .part + replace so an interrupted save never looks like a valid volume.
-    volume_part = volume_path.with_name(volume_path.name + ".part")
+    volume_part = volume_path.with_name(volume_path.name + f".{uuid4().hex}.part")
     try:
         with volume_part.open("wb") as out:
             np.save(out, volume)

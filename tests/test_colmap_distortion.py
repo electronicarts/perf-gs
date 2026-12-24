@@ -343,3 +343,39 @@ def test_auto_lens_recovers_vignetting_on_distorted_binary_scene(tmp_path: Path)
     fitted_beta, contrasts = fit_lens_strength(scene, train_images, targets)
     assert contrasts > 0
     assert fitted_beta == pytest.approx(beta, abs=0.05)
+
+
+def test_parse_colmap_bin_rejects_oversized_counts(tmp_path: Path) -> None:
+    import struct
+    from trainer.data.colmap import _parse_images_bin, _parse_points3d_bin
+
+    bad_images = tmp_path / "images.bin"
+    with bad_images.open("wb") as f:
+        f.write(struct.pack("<Q", 1))
+        f.write(struct.pack("<i4d3di", 1, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1))
+        f.write(b"a.png\x00")
+        f.write(struct.pack("<Q", 10_000_000_000))
+    with pytest.raises(ValueError, match="truncated COLMAP binary file"):
+        _parse_images_bin(bad_images)
+
+    bad_points = tmp_path / "points3D.bin"
+    with bad_points.open("wb") as f:
+        f.write(struct.pack("<Q", 1))
+        f.write(struct.pack("<Q3d3BdQ", 1, 0.0, 0.0, 1.0, 128, 128, 128, 0.1, 10_000_000_000))
+    with pytest.raises(ValueError, match="truncated COLMAP binary file"):
+        _parse_points3d_bin(bad_points)
+
+
+def test_map_ordered_chunked_raises_on_failing_item() -> None:
+    from trainer.data.parallel import map_ordered
+
+    def flaky(x: int) -> int:
+        if x == 4:
+            raise RuntimeError("boom-4")
+        return x * 10
+
+    got: list[int] = []
+    with pytest.raises(RuntimeError, match="boom-4"):
+        for value in map_ordered(flaky, (i for i in range(8)), workers=2, chunk_size=3):
+            got.append(value)
+    assert got == [0, 10, 20, 30]

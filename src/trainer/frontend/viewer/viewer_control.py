@@ -162,6 +162,10 @@ class ViewerSession:
         """Whether the viewer loop has been started and is still running."""
         return self._viewer is not None and self._viewer.is_alive()
 
+    @property
+    def shutdown_event(self) -> threading.Event | None:
+        return self._viewer.shutdown_event if self._viewer is not None else None
+
     def wait_for_start(self) -> None:
         """Block until the viewer's 'Start Training' button, Enter in this terminal, or the window closing."""
         if self._viewer is None:

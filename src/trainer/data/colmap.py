@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import struct
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -128,11 +129,18 @@ def _parse_cameras(path: Path) -> dict[int, dict]:
 
 def _parse_images(path: Path) -> list[dict]:
     entries: list[dict] = []
-    with path.open("r") as f:
-        lines = [ln.strip() for ln in f if ln.strip() and not ln.startswith("#")]
-    # Alternating: metadata, feature-points, metadata, feature-points, ...
-    for meta in lines[::2]:
-        parts = meta.split()
+    with path.open("r", encoding="utf-8") as f:
+        raw_lines = [ln.rstrip("\r\n") for ln in f]
+    idx = 0
+    n = len(raw_lines)
+    while idx < n:
+        stripped = raw_lines[idx].strip()
+        if not stripped or stripped.startswith("#"):
+            idx += 1
+            continue
+        parts = stripped.split(maxsplit=9)
+        if len(parts) < 10:
+            raise ValueError(f"malformed image header line in {path}: {stripped!r}")
         entries.append({
             "image_id": int(parts[0]),
             "qw": float(parts[1]), "qx": float(parts[2]),
@@ -141,6 +149,11 @@ def _parse_images(path: Path) -> list[dict]:
             "camera_id": int(parts[8]),
             "name": parts[9],
         })
+        # Advance past the mandatory POINTS2D line (even when empty for 0-feature views).
+        if idx + 1 < n and not raw_lines[idx + 1].lstrip().startswith("#"):
+            idx += 2
+        else:
+            idx += 1
     return entries
 
 
@@ -188,32 +201,52 @@ def _srgb_colors_to_sh0(srgb: np.ndarray) -> np.ndarray:
     return ((srgb - 0.5) / _SH_C0).astype(np.float32)
 
 
-def _find_sparse_dir(scene_dir: Path) -> tuple[Path | None, str]:
-    """Tries sparse/0/text/*.txt, then sparse/0/*.txt, then sparse/0/*.bin."""
+def _has_complete_sparse_files(directory: Path, ext: str, min_size: int = 1, *, require_points3d: bool = True) -> bool:
+    names = ("cameras", "images", "points3D") if require_points3d else ("cameras", "images")
+    return all(
+        (directory / f"{stem}.{ext}").is_file()
+        and (directory / f"{stem}.{ext}").stat().st_size >= min_size
+        for stem in names
+    )
+
+
+def _find_sparse_dir(scene_dir: Path, *, require_points3d: bool = True) -> tuple[Path | None, str]:
+    """Tries complete sparse/0/text/*.txt, then sparse/0/*.txt, then sparse/0/*.bin."""
     d = scene_dir / "sparse" / "0" / "text"
-    if (d / "cameras.txt").exists():
+    if _has_complete_sparse_files(d, "txt", min_size=1, require_points3d=require_points3d):
         return d, "text"
     d = scene_dir / "sparse" / "0"
-    if (d / "cameras.txt").exists():
+    if _has_complete_sparse_files(d, "txt", min_size=1, require_points3d=require_points3d):
         return d, "text"
-    if (d / "cameras.bin").exists():
+    if _has_complete_sparse_files(d, "bin", min_size=8, require_points3d=require_points3d):
         return d, "bin"
     return None, ""
+
+
+def _read_exact_bin(f, num_bytes: int, path: Path) -> bytes:
+    buf = f.read(num_bytes)
+    if len(buf) != num_bytes:
+        raise ValueError(
+            f"truncated COLMAP binary file {path}: expected {num_bytes} bytes, got {len(buf)}"
+        )
+    return buf
 
 
 def _parse_cameras_bin(path: Path) -> dict[int, dict]:
     cameras: dict[int, dict] = {}
     with path.open("rb") as f:
-        num_cameras = struct.unpack("<Q", f.read(8))[0]
+        num_cameras = struct.unpack("<Q", _read_exact_bin(f, 8, path))[0]
         for _ in range(num_cameras):
-            cam_id, model_id, w, h = struct.unpack("<iIQQ", f.read(24))
+            cam_id, model_id, w, h = struct.unpack("<iIQQ", _read_exact_bin(f, 24, path))
             spec = _MODELS_BY_ID.get(model_id)
             if spec is not None:
-                params = struct.unpack(f"<{spec.num_params}d", f.read(spec.num_params * 8))
+                params = struct.unpack(
+                    f"<{spec.num_params}d", _read_exact_bin(f, spec.num_params * 8, path),
+                )
                 cameras[cam_id] = _build_camera_record(spec, int(w), int(h), params)
             elif model_id in _UNSUPPORTED_BIN_PARAMS:
                 _, num_params = _UNSUPPORTED_BIN_PARAMS[model_id]
-                f.read(num_params * 8)
+                _read_exact_bin(f, num_params * 8, path)
             else:
                 raise ValueError(f"unsupported COLMAP camera model id {model_id}")
     return cameras
@@ -321,29 +354,36 @@ def _undistort_points(
 def _parse_images_bin(path: Path, track_names: set[str] | None = None) -> list[dict]:
     entries: list[dict] = []
     with path.open("rb") as f:
-        num_images = struct.unpack("<Q", f.read(8))[0]
+        file_size = os.fstat(f.fileno()).st_size
+        num_images = struct.unpack("<Q", _read_exact_bin(f, 8, path))[0]
         for _ in range(num_images):
-            image_id = struct.unpack("<i", f.read(4))[0]
-            qw, qx, qy, qz = struct.unpack("<4d", f.read(32))
-            tx, ty, tz = struct.unpack("<3d", f.read(24))
-            camera_id = struct.unpack("<i", f.read(4))[0]
-            # Image name: null-terminated string.
-            name_bytes = b""
+            image_id = struct.unpack("<i", _read_exact_bin(f, 4, path))[0]
+            qw, qx, qy, qz = struct.unpack("<4d", _read_exact_bin(f, 32, path))
+            tx, ty, tz = struct.unpack("<3d", _read_exact_bin(f, 24, path))
+            camera_id = struct.unpack("<i", _read_exact_bin(f, 4, path))[0]
+            name_bytes = bytearray()
             while True:
                 c = f.read(1)
+                if not c:
+                    raise ValueError(f"unterminated image name for image_id {image_id} in {path}")
                 if c == b"\x00":
                     break
-                name_bytes += c
+                name_bytes.extend(c)
             name = name_bytes.decode("utf-8")
-            # Only calibration needs registered observations, and only for its sampled train views.
-            num_points2d = struct.unpack("<Q", f.read(8))[0]
+            num_points2d = struct.unpack("<Q", _read_exact_bin(f, 8, path))[0]
+            remaining = file_size - f.tell()
+            if num_points2d > remaining // 24:
+                raise ValueError(
+                    f"truncated COLMAP binary file {path}: expected {int(num_points2d) * 24} bytes, got {remaining}"
+                )
+            byte_count = int(num_points2d) * 24
             tracks = {}
             if track_names is not None and name in track_names:
                 dtype = np.dtype([("xy", "<f8", 2), ("id", "<i8")])
-                features = np.frombuffer(f.read(num_points2d * 24), dtype)
+                features = np.frombuffer(_read_exact_bin(f, byte_count, path), dtype).copy()
                 tracks["tracks"] = features[features["id"] >= 0]
-            else:
-                f.seek(num_points2d * 24, 1)
+            elif byte_count > 0:
+                f.seek(byte_count, 1)
             entries.append({
                 "image_id": image_id,
                 "qw": qw, "qx": qx, "qy": qy, "qz": qz,
@@ -360,10 +400,19 @@ def _parse_points3d_bin(path: Path) -> tuple[np.ndarray, np.ndarray]:
     pts: list[list[float]] = []
     colors: list[list[float]] = []
     with path.open("rb") as f:
-        num_points = struct.unpack("<Q", f.read(8))[0]
+        file_size = os.fstat(f.fileno()).st_size
+        num_points = struct.unpack("<Q", _read_exact_bin(f, 8, path))[0]
         for _ in range(num_points):
-            x, y, z, r, g, b, track_length = header.unpack(f.read(header.size))
-            f.seek(track_length * 8, 1)
+            x, y, z, r, g, b, track_length = header.unpack(
+                _read_exact_bin(f, header.size, path)
+            )
+            remaining = file_size - f.tell()
+            if track_length > remaining // 8:
+                raise ValueError(
+                    f"truncated COLMAP binary file {path}: expected {int(track_length) * 8} bytes, got {remaining}"
+                )
+            if track_length > 0:
+                f.seek(int(track_length) * 8, 1)
             pts.append([x, y, z])
             colors.append([r / 255.0, g / 255.0, b / 255.0])
     positions = np.array(pts, dtype=np.float32) if pts else np.zeros((0, 3), dtype=np.float32)
@@ -411,6 +460,8 @@ def load_colmap(
         imgs = _parse_images_bin(sparse_dir / "images.bin")
         pts3d, pts_colors = _parse_points3d_bin(sparse_dir / "points3D.bin")
 
+    if not imgs:
+        raise ValueError(f"COLMAP sparse reconstruction in {sparse_dir} contains zero images")
     imgs = sorted(imgs, key=lambda r: r["name"])
 
     size_counts: dict[tuple[int, int], int] = {}

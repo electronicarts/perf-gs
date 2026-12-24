@@ -22,6 +22,7 @@ from trainer.config.config_types import MaskMode
 from trainer.common.masking import is_valid_mask
 from trainer.backend.densify.structure_tensor import StructureTensor
 from trainer.backend.memory.budget import GIB, allocated_bytes, available_bytes, fit_capacity
+from trainer.backend.memory.buffers import max_sort_pairs_limit
 from trainer.backend.platform import query_video_memory
 from trainer.backend.render.pipeline import (
     TrainingPipeline,
@@ -169,9 +170,12 @@ class TrainingApplication:
         """Load the scene and resolve what depends on it; not the device, pipeline or viewer."""
         self.args.scene = str(scene_dir)
         self.scene_context = scene = load_scene_context(self.args, prepared)
+        max_pairs_cap = (max_sort_pairs_limit(self.device, width=scene.width, height=scene.height)
+                         if self.device is not None else None)
         validate_training_config(self.args, n_cams=scene.camera_count,
                                  n_train=len(scene.train_indices),
-                                 n_test=len(scene.test_indices))
+                                 n_test=len(scene.test_indices),
+                                 max_sort_pairs_cap=max_pairs_cap)
         self.config = RunConfig.from_args(self.args, scene.extent)
         self._write_resolved_config()
         self._prepare_target_dataset()

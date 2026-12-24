@@ -37,6 +37,9 @@ ETA_ACCUM_COMPONENTS = ("n_high", "n_low", "max_x", "max_y", "max_z")
 
 # Full-resolution indoor training can exceed 15.5M splat/tile pairs in one view.
 DEFAULT_MAX_SORT_PAIRS = 16_776_960
+# Storage-buffer byte offsets are 32-bit unsigned across shaders and graphics APIs.
+MAX_STORAGE_BUFFER_BYTES = (1 << 32) - 1
+DEFAULT_MAX_DISPATCH_GROUPS_X = 65_535
 PPISP_PARAMS = 6
 PPISP_GRADIENT_SHARDS = 64
 
@@ -48,6 +51,44 @@ def ceil_div(a: int, b: int) -> int:
 def max_raster_buckets(max_sort_pairs: int, num_tiles: int) -> int:
     """Upper bound on sum over tiles of ceil(len / RASTER_BUCKET_SIZE)."""
     return ceil_div(max_sort_pairs, RASTER_BUCKET_SIZE) + num_tiles
+
+
+def check_storage_buffer_size(label: str, size_bytes: int) -> None:
+    """Reject storage buffers that would wrap 32-bit unsigned byte addressing."""
+    if size_bytes > MAX_STORAGE_BUFFER_BYTES:
+        raise ValueError(
+            f"buffer '{label}' needs {size_bytes:,} bytes "
+            f"({size_bytes / 1024**3:.2f} GiB), exceeding the 32-bit "
+            f"storage-buffer limit of {MAX_STORAGE_BUFFER_BYTES:,} bytes "
+            f"(4 GiB - 1); lower --max-splats, --max-sort-pairs, or --sh-degree")
+
+
+def max_sort_pairs_limit(device: spy.Device | None = None, *,
+                         width: int = 0, height: int = 0) -> int:
+    """Upper bound on sort pairs from 1D dispatch width and 4 GiB storage buffers."""
+    groups_x = (int(device.info.limits.max_compute_dispatch_thread_groups[0])
+                if device is not None else DEFAULT_MAX_DISPATCH_GROUPS_X)
+    # keys_lo / keys_hi / values are uint (4 B/pair); pass_hist is 1024 B/block.
+    cap = min(groups_x * RADIX_PART_SIZE, MAX_STORAGE_BUFFER_BYTES // 4)
+    if width > 0 and height > 0:
+        tiles_x, tiles_y = _tile_grid(width, height)
+        num_tiles = tiles_x * tiles_y
+        # raster_checkpoints stores TILE_AREA * 8 B per bucket.
+        max_buckets = MAX_STORAGE_BUFFER_BYTES // (TILE_AREA * 8)
+        cap = min(cap, max(0, (max_buckets - num_tiles) * RASTER_BUCKET_SIZE))
+    return cap
+
+
+def _check_sort_pairs_limit(device: spy.Device | None, max_sort_pairs: int,
+                            width: int, height: int) -> None:
+    if device is None:
+        return
+    limit = max_sort_pairs_limit(device, width=width, height=height)
+    if not 1 <= max_sort_pairs <= limit:
+        raise ValueError(
+            f"max_sort_pairs {max_sort_pairs:,} is outside the supported range "
+            f"1..{limit:,} at {width}x{height} (device 1D dispatch width and "
+            f"4 GiB storage-buffer limit)")
 
 
 _DEFAULT_BUFFER_USAGE = (
@@ -75,10 +116,13 @@ def _make_labeled_ndbuffer(device, dtype, shape, label, usage):
         desc.dtype = element_type
         desc.element_layout = element_type.buffer_layout.reflection
         size = element_count * element_type.buffer_layout.reflection.stride
+        check_storage_buffer_size(label, size)
         buffer = device.create_buffer(
             size=size, usage=usage,
             memory_type=spy.MemoryType.device_local, label=label)
         return NativeNDBuffer(device, desc, buffer)
+    except ValueError:
+        raise
     except Exception:
         return spy.NDBuffer(device=device, dtype=dtype, shape=shape, usage=usage)
 
@@ -456,6 +500,7 @@ def allocate(
     ppisp_view_count: int = 0,
 ) -> GaussianBuffers:
     """Allocate everything forward, backward, Adam and densification use."""
+    _check_sort_pairs_limit(device, max_sort_pairs, width, height)
     types = _reflect_types(shared_data_module)
     fixed_dtype = fixed_point_format(shared_data_module or device).buffer_dtype
     allocator = _allocator if _allocator is not None else _Alloc(device, width, height, fixed_dtype)
@@ -618,6 +663,7 @@ def allocate_viewer(
     _allocator=None,
 ) -> GaussianBuffers:
     """Allocate only what the forward pass reads (several GB less than :func:`allocate`)."""
+    _check_sort_pairs_limit(device, max_sort_pairs, width, height)
     types = _reflect_types(shared_data_module)
     allocator = _allocator if _allocator is not None else _Alloc(device, width, height)
     num_tiles_x, num_tiles_y = _tile_grid(width, height)
